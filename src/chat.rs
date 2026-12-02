@@ -1055,7 +1055,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         // batch; an undeclared batch keeps waiting for the end frame, and a
         // stream that goes quiet is reported as an error rather than finished
         // early with half a reply missing.
-        let batch_ready = !decoder.has_partial_frame() && batch.ready();
+        let batch_ready = !decoder.has_partial_frame() && batch.settled();
         if batch_ready {
             let decision = decide_end(
                 StreamEnd::ToolBatchReady,
@@ -1300,9 +1300,13 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                             request_id,
                             timeouts.append_timeout_ms,
                         )? {
-                            let index = batch.emitted.len();
                             let id = call["id"].as_str().unwrap_or_default().to_string();
-                            if batch.emitted.insert(id) {
+                            // The index must be taken after the duplicate check:
+                            // a repeated id used to claim the next slot and leave
+                            // a hole in the caller's tool_calls array.
+                            if !batch.emitted.contains(&id) {
+                                let index = batch.emitted.len();
+                                batch.emitted.insert(id);
                                 out.delta(json!({"tool_calls":[{
                                     "index": index,
                                     "id": call["id"],
@@ -1323,9 +1327,6 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                         timeouts.append_timeout_ms,
                     )?,
                     _ => {}
-                }
-                if batch.emitted.is_empty() {
-                    batch.ready();
                 }
             }
         }

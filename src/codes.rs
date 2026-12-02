@@ -17,6 +17,10 @@ pub const CONNECT_PROTOCOL: &str = "cursor_connect_protocol";
 pub const EMPTY_REPLY: &str = "cursor_empty_reply";
 /// The declared tool count never arrived in full.
 pub const TOOL_BATCH_INCOMPLETE: &str = "cursor_tool_batch_incomplete";
+/// The declared batch was fully accounted for, but every call was refused, so
+/// no tool call reached the caller. Reporting this as a finished tool turn would
+/// hand the caller `finish_reason: "tool_calls"` and an empty tool list.
+pub const TOOL_CALLS_UNAVAILABLE: &str = "cursor_tool_calls_unavailable";
 
 // ---- Category 2: transport ----
 /// The upstream connection failed for a reason that is not a clean cut.
@@ -93,11 +97,12 @@ pub const CATEGORIES: [&str; 13] = [
 ];
 
 /// Every code this plugin can emit, for validation and documentation.
-pub const ALL: [&str; 21] = [
+pub const ALL: [&str; 22] = [
     STREAM_EOF,
     CONNECT_PROTOCOL,
     EMPTY_REPLY,
     TOOL_BATCH_INCOMPLETE,
+    TOOL_CALLS_UNAVAILABLE,
     STREAM_ERROR,
     APPEND_UNCONFIRMED,
     PARTIAL_STREAM,
@@ -120,7 +125,11 @@ pub const ALL: [&str; 21] = [
 /// Which of the thirteen categories a code belongs to.
 pub fn category(code: &str) -> &'static str {
     let name = match code {
-        STREAM_EOF | CONNECT_PROTOCOL | EMPTY_REPLY | TOOL_BATCH_INCOMPLETE => "protocol",
+        STREAM_EOF
+        | CONNECT_PROTOCOL
+        | EMPTY_REPLY
+        | TOOL_BATCH_INCOMPLETE
+        | TOOL_CALLS_UNAVAILABLE => "protocol",
         STREAM_ERROR | APPEND_UNCONFIRMED | PARTIAL_STREAM => "transport",
         FIRST_OUTPUT_TIMEOUT | STREAM_IDLE => "timeout",
         CANCELLED => "cancel",
@@ -153,6 +162,7 @@ pub fn canonical(raw: &str) -> &'static str {
         "connect_protocol" => CONNECT_PROTOCOL,
         "empty_reply" => EMPTY_REPLY,
         "tool_batch_incomplete" => TOOL_BATCH_INCOMPLETE,
+        "tool_calls_unavailable" => TOOL_CALLS_UNAVAILABLE,
         "stream_error" => STREAM_ERROR,
         "append_unconfirmed" => APPEND_UNCONFIRMED,
         "partial_stream" => PARTIAL_STREAM,

@@ -273,16 +273,11 @@ impl ToolCallState {
         self.emitted.len() as u64 + self.answered + self.completed.len() as u64
     }
 
-    /// The declared batch arrived in full and at least one call was emitted.
-    pub fn ready(&mut self) -> bool {
-        if self.expected == 0 || self.satisfied() < self.expected {
-            return false;
-        }
-        if self.emitted.is_empty() {
-            *self = Self::default();
-            return false;
-        }
-        true
+    /// The declared count was met, whether by emitted calls, refused calls or
+    /// completed calls. This is the protocol signal that closes a batch; the
+    /// state is left untouched so a later decision still sees what happened.
+    pub fn settled(&self) -> bool {
+        self.expected > 0 && self.satisfied() >= self.expected
     }
 
     /// A declared batch that never arrived in full.
@@ -454,7 +449,16 @@ pub fn decide_end(
                 EndDecision::Finish
             }
         }
-        StreamEnd::ToolBatchReady => EndDecision::FinishTools,
+        StreamEnd::ToolBatchReady => {
+            if batch.has_tools() {
+                EndDecision::FinishTools
+            } else {
+                // Every call in the declared batch was refused, so the caller
+                // never saw a tool call. A "tool_calls" finish here would be a
+                // lie and an empty tool turn for the client.
+                EndDecision::Fail(super::codes::TOOL_CALLS_UNAVAILABLE)
+            }
+        }
         StreamEnd::Cancelled => EndDecision::Fail(super::codes::CANCELLED),
         StreamEnd::TurnEndedNoFrame => {
             // The upstream said the turn is over but the frames did not form a
@@ -472,9 +476,9 @@ pub fn decide_end(
             }
         }
         StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
-            if conv.tools_started {
-                EndDecision::Fail(super::codes::PARTIAL_STREAM)
-            } else if !attempt.produced_output() && !conv.has_output() && !batch.has_tools() {
+            if let Some(failure) = tool_turn_failure(conv, batch) {
+                failure
+            } else if !attempt.produced_output() && !conv.has_output() {
                 EndDecision::Fail(super::codes::STREAM_EOF)
             } else if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
@@ -485,13 +489,12 @@ pub fn decide_end(
         StreamEnd::EofPartialFrame => {
             // A half frame is a protocol violation, not a clean cut: recover only
             // when nothing was produced, so we do not append a truncated payload.
-            let untouched = !conv.tools_started
-                && !attempt.produced_output()
-                && !conv.has_output()
-                && !batch.has_tools();
-            if untouched && recovery.attempts < timeouts.max_attempts {
+            let untouched = !attempt.produced_output() && !conv.has_output();
+            if let Some(failure) = tool_turn_failure(conv, batch) {
+                failure
+            } else if untouched && recovery.attempts < timeouts.max_attempts {
                 EndDecision::Continue
-            } else if attempt.produced_output() || batch.has_tools() || conv.tools_started {
+            } else if attempt.produced_output() {
                 EndDecision::Fail(super::codes::PARTIAL_STREAM)
             } else {
                 EndDecision::Fail(super::codes::STREAM_EOF)
@@ -500,12 +503,27 @@ pub fn decide_end(
         StreamEnd::TransportError => EndDecision::Fail(super::codes::STREAM_ERROR),
         StreamEnd::FirstOutputTimeout => EndDecision::Fail(super::codes::FIRST_OUTPUT_TIMEOUT),
         StreamEnd::StreamIdle => {
-            if !conv.tools_started && attempt.produced_output() && recovery.can_continue(timeouts) {
+            // An idle stream is the same cut as any other transport stop: it may
+            // only be continued through the shared recovery gate, which refuses
+            // once tool semantics were entered or the budget is spent.
+            if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
             } else {
                 EndDecision::Fail(super::codes::STREAM_IDLE)
             }
         }
+    }
+}
+/// A turn that entered tool semantics can never be treated as an ordinary cut:
+/// the caller either already holds tool calls (`partial_stream`) or asked for a
+/// tool this plugin refused, in which case the batch never became a usable turn.
+fn tool_turn_failure(conv: &ConversationState, batch: &ToolCallState) -> Option<EndDecision> {
+    if conv.tools_started || batch.has_tools() {
+        Some(EndDecision::Fail(super::codes::PARTIAL_STREAM))
+    } else if batch.touched() {
+        Some(EndDecision::Fail(super::codes::TOOL_CALLS_UNAVAILABLE))
+    } else {
+        None
     }
 }
 /// Shared recovery gate. A continuation is refused once a tool call reached the
@@ -657,7 +675,10 @@ mod tests {
                 &recovery,
                 &Timeouts::production()
             ),
-            EndDecision::Fail(codes::PARTIAL_STREAM)
+            // Audit A-01/A-02: still a hard failure, now with the code that says
+            // why — the upstream wanted a tool this plugin refused, so no tool
+            // call ever reached the caller.
+            EndDecision::Fail(codes::TOOL_CALLS_UNAVAILABLE)
         );
     }
 
@@ -919,14 +940,14 @@ mod tests {
         let mut batch = ToolCallState::default();
         batch.emitted.insert("call_1".into());
         batch.started.insert("call_1".into());
-        assert!(!batch.ready());
+        assert!(!batch.settled());
         assert!(!batch.incomplete());
-        // With a declared count the same state is not ready until it is met.
+        // With a declared count the same state is not settled until it is met.
         batch.expected = 2;
-        assert!(!batch.ready());
+        assert!(!batch.settled());
         assert!(batch.incomplete());
         batch.answered = 1;
-        assert!(batch.ready());
+        assert!(batch.settled());
     }
 
     #[test]
@@ -959,7 +980,106 @@ mod tests {
                 &recovery,
                 &timeouts()
             ),
-            EndDecision::Fail(codes::PARTIAL_STREAM)
+            EndDecision::Fail(codes::TOOL_CALLS_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn a_settled_batch_without_emitted_calls_keeps_its_state() {
+        // Audit A-01: ready() used to reset the whole state when a declared
+        // batch was fully accounted for by refused calls. That wiped `observed`,
+        // so touched() went false and an already-refused tool turn became
+        // continuable again. A query must not mutate.
+        // No `mut` needed any more: the check no longer rewrites state.
+        let batch = ToolCallState {
+            observed: true,
+            expected: 2,
+            answered: 2,
+            ..Default::default()
+        };
+        assert!(batch.settled());
+        assert!(batch.touched());
+        assert!(!batch.has_tools());
+        assert_eq!(batch.expected, 2);
+        assert_eq!(batch.answered, 2);
+        assert!(batch.settled());
+        assert!(batch.touched());
+    }
+
+    #[test]
+    fn a_settled_batch_without_emitted_calls_never_claims_tool_calls() {
+        // Audit A-02: finish_reason must not lie. A batch whose every call was
+        // refused produced no tool_calls for the client, so reporting
+        // "tool_calls" hands the caller an empty tool turn.
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let batch = ToolCallState {
+            observed: true,
+            expected: 1,
+            answered: 1,
+            ..Default::default()
+        };
+        let decision = decide_end(
+            StreamEnd::ToolBatchReady,
+            &conv,
+            &attempt,
+            &batch,
+            &RecoveryState::new(0),
+            &timeouts(),
+        );
+        assert_ne!(decision, EndDecision::FinishTools);
+        assert_eq!(decision, EndDecision::Fail(codes::TOOL_CALLS_UNAVAILABLE));
+    }
+
+    #[test]
+    fn stream_idle_after_tool_semantics_never_continues() {
+        // Audit A-03: the idle branch checked only conv.tools_started, so a
+        // mid-tool turn that went quiet could be spliced with a new run.
+        let conv = ConversationState {
+            text: "partial".into(),
+            ..Default::default()
+        };
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let batch = ToolCallState {
+            observed: true,
+            expected: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_end(
+                StreamEnd::StreamIdle,
+                &conv,
+                &attempt,
+                &batch,
+                &RecoveryState::new(1024),
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::STREAM_IDLE)
+        );
+    }
+
+    #[test]
+    fn partial_frame_after_tool_semantics_never_retries() {
+        // Audit A-04: a half frame after tool semantics is a protocol
+        // violation; retrying would replay a turn that already touched tools.
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState {
+            observed: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            decide_end(
+                StreamEnd::EofPartialFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &RecoveryState::new(1024),
+                &timeouts()
+            ),
+            EndDecision::Continue
         );
     }
 }

@@ -367,6 +367,34 @@ test("declared incomplete tool batch is reported as an error", () => {
   assert.match(run.output.error.message, /批次未收全/)
 })
 
+test("a batch whose every call was refused never reports tool_calls", () => {
+  // Audit A-02: the plugin answered "unsupported" to every call, so the caller
+  // received no tool call at all. Finishing with finish_reason "tool_calls"
+  // would hand it an empty tool turn, so this must be an explicit failure.
+  // A request that declares no tools: every upstream call must be refused.
+  const run = hostRun({
+    body: {model: "auto", messages: [{role: "user", content: "fixture"}]},
+    attempts: [{chunks: [toolCount(1), tool("nope"), end()]}],
+  })
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_tool_calls_unavailable")
+  assert.ok(!run.frames.some((row) => row.choices[0].finish_reason === "tool_calls"))
+  assert.ok(!run.frames.some((row) => row.choices[0].delta.tool_calls))
+})
+
+test("a refused tool batch is never continued after a transport cut", () => {
+  // Audit A-01: the refused call used to be forgotten by a state reset, which
+  // re-enabled continuation on a turn that already answered tool semantics.
+  const run = hostRun({body: {model: "auto", messages: [{role: "user", content: "fixture"}]}, attempts: [{
+    chunks: [toolCount(2), tool("nope")],
+    readError: {message: "error decoding response body → peer closed connection without sending TLS close_notify", status: 502},
+    kvLookup: "history",
+  }]})
+  assert.equal(run.attempts, 1)
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_tool_calls_unavailable")
+})
+
 test("gzip frames are supported and unknown compression is rejected", () => {
   const zipped = frame(gzipSync(content("gzip").subarray(5)), 1)
   const success = hostRun({attempts: [{headers: {"connect-content-encoding": "gzip"}, chunks: [zipped, end()]}]})
