@@ -10,6 +10,8 @@ use super::{
     },
 };
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
+
+use super::diagnostics;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -624,6 +626,28 @@ enum AttemptEnd {
 }
 
 pub fn forward(body: Value) -> Result<()> {
+    // Requirement 13: the ring record is owned here so every exit path,
+    // success or failure, leaves one line behind. The host has no log channel
+    // (C-02), so this is the only durable trace the SDK offers.
+    let started = sdk::now();
+    let mut diag = diagnostics::Record::default();
+    let result = forward_inner(body, &mut diag);
+    diag.elapsed_ms = sdk::now().saturating_sub(started);
+    match &result {
+        Ok(()) => {
+            diag.outcome = diagnostics::OUTCOME_FINISHED.to_string();
+            diag.code = diagnostics::CODE_OK.to_string();
+        }
+        Err(error) => {
+            diag.outcome = diagnostics::outcome_for(diag.head_sent).to_string();
+            diag.code = error.code.clone().unwrap_or_default();
+        }
+    }
+    diagnostics::record(diag);
+    result
+}
+
+fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
     let timeouts = timeouts();
     if http::json_exceeds(&body, timeouts.max_request_bytes)? {
         return Err(Error::http(413, "Halo Cursor 请求正文超过 4 MiB"));
@@ -686,6 +710,10 @@ pub fn forward(body: Value) -> Result<()> {
         if recovery.first_body_bytes == 0 {
             recovery.first_body_bytes = first.len();
         }
+        diag.request_id = request_id.clone();
+        diag.model = model_raw.to_string();
+        diag.attempts = recovery.attempts;
+        diag.continues = recovery.continues;
         let result = run_attempt(
             &mut out,
             AttemptRequest {
@@ -696,8 +724,10 @@ pub fn forward(body: Value) -> Result<()> {
                 tools: &tools,
                 recovery: &recovery,
                 timeouts: &timeouts,
+                diag: &mut *diag,
             },
         );
+        diag.head_sent = out.head_sent;
         match result {
             // Requirement 8: Max Mode is never switched on behind the user's
             // back without leaving a trace. The retry is still automatic because
@@ -800,13 +830,20 @@ pub fn forward(body: Value) -> Result<()> {
             Ok(AttemptEnd::Finished) => return Ok(()),
             Ok(AttemptEnd::Ended(decision, usage, diagnostic)) => {
                 out.record_usage(usage);
+                // Requirement 13: the transport facts of the attempt that
+                // actually failed belong in the caller-visible message, not only
+                // in a note that is dropped when the verdict is a failure.
+                let detail = diagnostic.clone();
                 if diagnostic.is_some() {
                     recovery.last_cut = diagnostic;
                 }
-                return Err(with_note(
-                    decision_error(decision, &recovery, &timeouts),
-                    max_mode_note.as_deref(),
-                ));
+                let mut error = decision_error(decision, &recovery, &timeouts);
+                if let Some(detail) = detail.as_deref() {
+                    if !error.message.contains(detail) {
+                        error.message = format!("{}；断流诊断：{detail}", error.message);
+                    }
+                }
+                return Err(with_note(error, max_mode_note.as_deref()));
             }
             Err(mut error) if out.head_sent && error.status != Some(499) => {
                 if let Some(diagnostic) = recovery.last_cut.as_deref() {
@@ -849,15 +886,17 @@ fn with_note(mut error: Error, note: Option<&str>) -> Error {
 }
 
 fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error {
+    // Requirement 4.2: the caller must be able to tell how much of the
+    // continuation budget was spent before the generation was abandoned.
     let detail = recovery
         .last_cut
         .as_deref()
-        .map(|value| format!("；最近断流诊断：{value}"))
+        .map(|value| format!("；此前断流诊断：{value}"))
         .unwrap_or_default();
     Error::http(
         502,
         format!(
-            "Cursor 流已输出后中断：传输层切断且续写已用尽（{} 次，配置上限 {} 次{detail}）",
+            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}",
             recovery.continues, timeouts.max_continues
         ),
     )
@@ -893,6 +932,12 @@ fn decision_error(decision: EndDecision, recovery: &RecoveryState, timeouts: &Ti
                 codes::FIRST_OUTPUT_TIMEOUT => "Cursor 流等待首个有效输出超时",
                 codes::CANCELLED => "Cursor 请求已取消",
                 codes::STREAM_ERROR => "Cursor 流读取失败",
+                // Requirement 3.5: a cut after the caller already saw bytes is
+                // one condition, whatever the transport detail was. The detail
+                // belongs in the message, not in a second code.
+                codes::PARTIAL_STREAM => {
+                    return partial_stream_error(recovery, timeouts);
+                }
                 _ => "Cursor 流已输出后中断",
             };
             // Only the two deadline codes are a gateway timeout; everything else
@@ -900,6 +945,9 @@ fn decision_error(decision: EndDecision, recovery: &RecoveryState, timeouts: &Ti
             // once, instead of at each call site.
             let status = match codes::category(code) {
                 "timeout" => 504,
+                // Requirement 11: a cancelled request is not a gateway fault;
+                // the caller cancelled it and must see 499, not a 502.
+                "cancel" => 499,
                 _ => 502,
             };
             Error::http(status, message).with_code(code)
@@ -938,6 +986,9 @@ struct AttemptRequest<'a> {
     tools: &'a [ToolDef],
     recovery: &'a RecoveryState,
     timeouts: &'a Timeouts,
+    /// Requirement 13: the attempt reports its transport counters here so the
+    /// ring can record them even when the attempt ends in an error.
+    diag: &'a mut diagnostics::Record,
 }
 
 fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<AttemptEnd> {
@@ -949,7 +1000,11 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         tools,
         recovery,
         timeouts,
+        diag,
     } = request;
+    // Requirement 13: the record is filled in place so an early return still
+    // leaves the caller with the counters of the attempt that actually failed.
+    diag.request_id = request_id.to_string();
     let open_body = proto::frame(&Pb::new().str(f::OPEN_REQUEST_ID, request_id).done());
     // Do not pass timeout_ms: Agent2API treats it as a hard total deadline on
     // the upstream download. Magpie's RunSSE fetch likewise has no wall-clock
@@ -1051,6 +1106,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                     attempt.last_beat = sdk::now();
                     attempt.heartbeats += 1;
                     attempt.heartbeat_failures = 0;
+                    diag.heartbeats = attempt.heartbeats;
                 }
                 Err(error) => {
                     attempt.heartbeat_failures += 1;
@@ -1134,6 +1190,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         }
         empty_read_delay = client::EMPTY_READ_INITIAL_MS;
         attempt.received_bytes += chunk.len() as u64;
+        diag.received_bytes = attempt.received_bytes;
 
         let frames = decoder
             .push(&chunk)
@@ -1169,6 +1226,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             let messages = proto::checked_fields_502(&frame.data)?;
             if !is_heartbeat(&messages) {
                 attempt.last_activity = sdk::now();
+                attempt.responded = true;
             }
             for message in messages {
                 match message.num {

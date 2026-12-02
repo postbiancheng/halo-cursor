@@ -251,13 +251,31 @@ pub fn frame(msg: &[u8]) -> Vec<u8> {
     head
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub end: bool,
     pub data: Vec<u8>,
 }
 
-const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Requirement 12: the host gives this plugin 128 MiB and runs up to eight
+/// instances, so one instance may not assume it can hold a large slice of that
+/// alone. Sixteen MiB per instance leaves the transcript, the tool payloads and
+/// the SDK bookkeeping room to breathe.
+pub const MEMORY_BUDGET_MIB: usize = 128;
+pub const MAX_CONCURRENCY: usize = 8;
+pub const PER_INSTANCE_BYTES: usize = MEMORY_BUDGET_MIB / MAX_CONCURRENCY * 1024 * 1024;
+
+/// A single Connect frame. Bounded well below the per-instance budget so a
+/// frame, its inflated copy and the decoded batch cannot add up past it.
+pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes decoded from one `push` call. This is a per-batch limit, not a
+/// per-stream one: the decoder drains what it consumed.
+pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Frames accepted from one `push` call.
+pub const MAX_BATCH_FRAMES: usize = 16_384;
+/// Requirement 12: compile-time proof that one frame, its inflated copy and the
+/// decoded batch stay inside a single instance share of the host budget.
+const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTES);
 
 pub struct FrameDecoder {
     buf: Vec<u8>,
@@ -316,7 +334,7 @@ impl FrameDecoder {
                 payload.to_vec()
             };
             decoded_bytes += data.len() + 5;
-            if decoded_bytes > MAX_BATCH_BYTES || out.len() >= 16_384 {
+            if decoded_bytes > MAX_BATCH_BYTES || out.len() >= MAX_BATCH_FRAMES {
                 return Err("Cursor Connect 帧批次超出大小限制");
             }
             out.push(Frame {
@@ -333,4 +351,100 @@ impl FrameDecoder {
 pub fn sha256_raw(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_of(len: usize, flags: u8) -> Vec<u8> {
+        let mut head = vec![flags];
+        head.extend_from_slice(&(len as u32).to_be_bytes());
+        head
+    }
+
+    #[test]
+    fn a_frame_header_that_claims_too_much_is_rejected_before_allocation() {
+        // Requirement 12: the length prefix is attacker-controlled, so it is
+        // checked against the budget before any buffer is sized from it.
+        let mut decoder = FrameDecoder::new("identity");
+        let mut input = frame_of(MAX_FRAME_BYTES + 1, 0);
+        input.extend_from_slice(b"x");
+        assert_eq!(decoder.push(&input), Err("Cursor Connect 帧超出大小限制"));
+    }
+
+    #[test]
+    fn a_batch_larger_than_the_input_budget_is_rejected() {
+        let mut decoder = FrameDecoder::new("identity");
+        let input = vec![0u8; MAX_BATCH_BYTES + 1];
+        assert_eq!(
+            decoder.push(&input),
+            Err("Cursor Connect 输入缓冲超出大小限制")
+        );
+    }
+
+    #[test]
+    fn an_unsupported_wire_flag_is_rejected() {
+        let mut decoder = FrameDecoder::new("identity");
+        let mut input = frame_of(0, 4);
+        input.extend_from_slice(b"");
+        assert_eq!(decoder.push(&input), Err("Cursor Connect 帧标志无效"));
+    }
+
+    #[test]
+    fn a_partial_frame_is_retained_until_the_rest_arrives() {
+        let mut decoder = FrameDecoder::new("identity");
+        let payload = b"hello";
+        let mut whole = frame_of(payload.len(), 0);
+        whole.extend_from_slice(payload);
+        assert!(decoder.push(&whole[..4]).unwrap().is_empty());
+        assert!(decoder.has_partial_frame());
+        let frames = decoder.push(&whole[4..]).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, payload.to_vec());
+        assert!(!frames[0].end);
+        assert!(!decoder.has_partial_frame());
+    }
+
+    #[test]
+    fn the_end_flag_is_parsed_and_zero_length_frames_are_allowed() {
+        let mut decoder = FrameDecoder::new("identity");
+        let frames = decoder.push(&frame_of(0, 2)).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].end);
+        assert!(frames[0].data.is_empty());
+    }
+
+    #[test]
+    fn a_field_number_beyond_the_wire_limit_is_rejected() {
+        // Field numbers above 2^29-1 cannot be encoded in a 32-bit key.
+        let mut key = Vec::new();
+        let mut value = (0x2000_0000u64) << 3;
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            key.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        assert!(checked_fields(&key).is_err());
+    }
+
+    #[test]
+    fn an_unterminated_varint_is_rejected_instead_of_read_as_zero() {
+        assert!(checked_fields(&[0x08, 0x80, 0x80]).is_err());
+    }
+
+    #[test]
+    fn a_string_field_that_is_not_utf8_is_replaced_rather_than_failing() {
+        // Lossy decoding is deliberate: one bad byte in a display string must
+        // not abort a whole generation.
+        let pb = Pb::new().bytes(1, &[0xff, 0xfe]).done();
+        let fields = checked_fields(&pb).unwrap();
+        assert_eq!(pb_str(&fields, 1), "\u{fffd}\u{fffd}");
+    }
 }

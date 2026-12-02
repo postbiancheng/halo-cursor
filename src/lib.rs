@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod codes;
 mod config;
+mod diagnostics;
 mod errors;
 mod models;
 mod proto;
@@ -93,6 +94,15 @@ fn admin(params: &Value) -> Result<Value> {
         "auth.methods" => Ok(login_methods()),
         // Outbound UA is per request (x-cursor-client-*), not account-wide.
         "network.user-agent" => Ok(json!({ "accountWide": false })),
+        // Requirement 13: the host exposes no log channel (capability limit
+        // C-02), so recent request records are read back through the admin
+        // surface instead of being invented as console output.
+        "diagnostics.recent" => Ok(json!({
+            "records": diagnostics::recent()
+                .iter()
+                .map(diagnostics::Record::as_json)
+                .collect::<Vec<_>>(),
+        })),
         _ => Err(Error::unsupported()),
     }
 }

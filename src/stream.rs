@@ -132,6 +132,15 @@ impl ConversationState {
         &self.reasoning[self.reasoning_from.min(self.reasoning.len())..]
     }
 
+    /// Whether anything at all reached the caller during this generation.
+    ///
+    /// Requirement 3.5: an empty reply is a generation-level fact. An attempt
+    /// that produced nothing after a successful continuation is not an empty
+    /// reply, because the caller already holds the earlier partial text.
+    pub fn has_output(&self) -> bool {
+        !self.text.is_empty() || !self.reasoning.is_empty()
+    }
+
     /// After a continuation, everything emitted so far is already in the
     /// transcript; start tracking from the new end.
     pub fn checkpoint(&mut self) {
@@ -151,6 +160,10 @@ pub struct AttemptState {
     pub reasoned: bool,
     /// The turn-finished event arrived.
     pub turn_ended: bool,
+    /// Any non-heartbeat downstream message arrived. The stream is alive even
+    /// when it has not produced user-visible text yet (tool events, turn
+    /// markers), so the first-output deadline must not fire on it.
+    pub responded: bool,
     /// Bytes received from upstream in this attempt.
     pub received_bytes: u64,
     /// When the attempt opened.
@@ -173,6 +186,7 @@ impl AttemptState {
             wrote: false,
             reasoned: false,
             turn_ended: false,
+            responded: false,
             received_bytes: 0,
             started_at: now,
             last_activity: now,
@@ -190,8 +204,15 @@ impl AttemptState {
     }
 
     /// First-output deadline check, scoped to this attempt.
+    ///
+    /// Requirement 3.2: the deadline exists to catch a stream that only ever
+    /// sends heartbeats. Once the upstream sends any real event (a tool event,
+    /// a turn marker), the stream is demonstrably alive and this deadline must
+    /// stand down; the idle deadline takes over from there.
     pub fn first_output_expired(&self, now: i64, timeouts: &Timeouts) -> bool {
-        !self.produced_output() && now.saturating_sub(self.started_at) >= timeouts.first_output_ms
+        !self.produced_output()
+            && !self.responded
+            && now.saturating_sub(self.started_at) >= timeouts.first_output_ms
     }
 
     /// Stream-idle deadline check, in *milliseconds since the last event*.
@@ -396,10 +417,17 @@ pub fn decide_end(
         StreamEnd::EndFrame => {
             if batch.incomplete() {
                 EndDecision::Fail(super::codes::TOOL_BATCH_INCOMPLETE)
-            } else if !attempt.produced_output() && !batch.has_tools() {
-                EndDecision::Fail(super::codes::EMPTY_REPLY)
             } else if batch.has_tools() {
                 EndDecision::FinishTools
+            } else if !attempt.produced_output() {
+                if conv.has_output() {
+                    // A clean end frame after a continuation that added nothing:
+                    // the caller holds half an answer, so this is a partial
+                    // reply, never a silent success.
+                    EndDecision::Fail(super::codes::PARTIAL_STREAM)
+                } else {
+                    EndDecision::Fail(super::codes::EMPTY_REPLY)
+                }
             } else {
                 EndDecision::Finish
             }
@@ -409,17 +437,23 @@ pub fn decide_end(
         StreamEnd::TurnEndedNoFrame => {
             // The upstream said the turn is over but the frames did not form a
             // clean finish. Never synthesize a [DONE] to hide this.
-            if conv.tools_started {
-                EndDecision::Fail(super::codes::STREAM_EOF)
-            } else if can_recover(conv, attempt, batch, recovery, timeouts) {
-                EndDecision::Continue
-            } else {
+            // A turn the upstream already closed is never continued: replaying it
+            // would ask a finished turn for output a second time.
+            if conv.tools_started
+                || attempt.produced_output()
+                || conv.has_output()
+                || batch.has_tools()
+            {
                 EndDecision::Fail(super::codes::PARTIAL_STREAM)
+            } else {
+                EndDecision::Fail(super::codes::STREAM_EOF)
             }
         }
         StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
             if conv.tools_started {
                 EndDecision::Fail(super::codes::PARTIAL_STREAM)
+            } else if !attempt.produced_output() && !conv.has_output() && !batch.has_tools() {
+                EndDecision::Fail(super::codes::STREAM_EOF)
             } else if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
             } else {
@@ -429,12 +463,14 @@ pub fn decide_end(
         StreamEnd::EofPartialFrame => {
             // A half frame is a protocol violation, not a clean cut: recover only
             // when nothing was produced, so we do not append a truncated payload.
-            if !conv.tools_started && !attempt.produced_output() {
-                if recovery.attempts < timeouts.max_attempts {
-                    EndDecision::Continue
-                } else {
-                    EndDecision::Fail(super::codes::STREAM_EOF)
-                }
+            let untouched = !conv.tools_started
+                && !attempt.produced_output()
+                && !conv.has_output()
+                && !batch.has_tools();
+            if untouched && recovery.attempts < timeouts.max_attempts {
+                EndDecision::Continue
+            } else if attempt.produced_output() || batch.has_tools() || conv.tools_started {
+                EndDecision::Fail(super::codes::PARTIAL_STREAM)
             } else {
                 EndDecision::Fail(super::codes::STREAM_EOF)
             }
@@ -644,6 +680,8 @@ mod tests {
     #[test]
     fn partial_frame_eof_is_a_protocol_error_once_output_exists() {
         let (conv, attempt, batch, recovery) = recovered();
+        // Output already reached the caller, so the reply is partial whatever
+        // the framing problem was; the code must say so.
         assert_eq!(
             decide_end(
                 StreamEnd::EofPartialFrame,
@@ -653,7 +691,7 @@ mod tests {
                 &recovery,
                 &timeouts()
             ),
-            EndDecision::Fail(codes::STREAM_EOF)
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -694,6 +732,30 @@ mod tests {
                 &timeouts()
             ),
             EndDecision::Fail(codes::EMPTY_REPLY)
+        );
+    }
+    #[test]
+    fn an_empty_continuation_is_a_partial_reply_not_an_empty_one() {
+        // Requirement 3.5: the caller already holds the earlier text, so a
+        // continuation that yields nothing must not be reported as an empty reply.
+        let conv = ConversationState {
+            text: "前半段".into(),
+            ..Default::default()
+        };
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState::default();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.continues = 1;
+        assert_eq!(
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -813,6 +875,17 @@ mod tests {
         assert!(batch.incomplete());
         batch.answered = 1;
         assert!(batch.ready());
+    }
+
+    #[test]
+    fn a_live_stream_without_text_does_not_hit_the_first_output_deadline() {
+        // Requirement 3.2/3.5: tool events prove the stream is alive, so the
+        // first-output deadline must not kill it; the idle deadline owns it.
+        let mut attempt = AttemptState::new(0);
+        attempt.responded = true;
+        assert!(!attempt.first_output_expired(60_000, &timeouts()));
+        let silent = AttemptState::new(0);
+        assert!(silent.first_output_expired(60_000, &timeouts()));
     }
 
     #[test]

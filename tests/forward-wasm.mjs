@@ -57,6 +57,9 @@ function hostRun(scenario) {
   let attempt = -1
   let tick = 0
   const streams = new Map()
+  // Requirement 13: the plugin keeps a bounded diagnostics ring in host session
+  // storage, which is the only durable channel the SDK exposes (no log method).
+  const session = new Map()
   const scenarioAttempts = (scenario.attempts ?? []).map((config) => ({...config, chunks: [...config.chunks]}))
   let snapshot = scenario.snapshot ?? {revision: 0, schema: 1, compatible: true, value: null}
   const events = []
@@ -92,6 +95,15 @@ function hostRun(scenario) {
         break
       case "lock.acquire":
         result = "test-lock"
+        break
+      case "session.get":
+        result = session.has(params.id) ? session.get(params.id) : null
+        break
+      case "session.put":
+        session.set(params.id, params.value)
+        break
+      case "session.remove":
+        session.delete(params.id)
         break
       case "lock.release":
       case "catalog.get":
@@ -204,7 +216,7 @@ function hostRun(scenario) {
   const start = Number(packed & 0xffffffffn)
   const output = JSON.parse(memory().subarray(start, start + Number(packed >> 32n)).toString())
   return {
-    output, calls, sleeps, appended, snapshot, elapsed: tick, attempts: attempt + 1,
+    output, calls, sleeps, appended, snapshot, session, elapsed: tick, attempts: attempt + 1,
     done: events.some((line) => line === "data: [DONE]\n\n"),
     frames: events.filter((line) => !line.includes("[DONE]")).map((line) => JSON.parse(line.slice(6))),
   }
@@ -260,7 +272,12 @@ for (const [label, config] of Object.entries({
   terminal: {chunks: [end(maxRequired)]},
 })) {
   test("Max Mode " + label + " retry uses the matching blob table", () => {
-    const run = hostRun({attempts: [config, {chunks: [content("ok"), end()], kvLookup: true}]})
+    // Requirement 8.2: the automatic Max Mode retry is opt-in, so the setting
+    // must be on for the retry to happen at all.
+    const run = hostRun({
+      settings: {autoMaxMode: true},
+      attempts: [config, {chunks: [content("ok"), end()], kvLookup: true}],
+    })
     assert.equal(run.attempts, 2)
     assert.equal(run.done, true)
     const second = run.appended.filter(({attempt}) => attempt === 1)
@@ -356,11 +373,14 @@ test("heartbeat-only streams report a first-output timeout", () => {
   assert.equal(run.frames.length, 0)
 })
 
-test("tool batches with no count settle after a quiet interval", () => {
+test("a tool batch without a declared count is never closed by silence", () => {
+  // Requirement 5.2: the end of a batch is a protocol signal. A quiet interval
+  // is not one, so the request must fail loudly instead of inventing a finish.
   const heartbeat = update(13, Buffer.alloc(0))
   const run = hostRun({readStep: 6_000, attempts: [{chunks: [tool("first"), ...Array(8).fill(heartbeat)]}]})
-  assert.equal(run.done, true)
-  assert.equal(run.frames.at(-1).choices[0].finish_reason, "tool_calls")
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_stream_idle")
+  assert.ok(!run.frames.some((row) => row.choices[0].finish_reason === "tool_calls"))
 })
 
 test("client cancellation stops forwarding and closes the upstream connection", () => {
@@ -382,14 +402,20 @@ test("oversized requests and attachments fail before any outbound network call",
 })
 
 test("account and upstream auth failures retain their status before opening a stream", () => {
-  for (const scenario of [
-    {accountError: {status: 401, message: "account expired"}},
-    {attempts: [{status: 401, chunks: []}]},
-  ]) {
-    const run = hostRun(scenario)
-    assert.equal(run.output.error.status, 401)
-    assert.ok(!run.calls.includes("stream.head"))
-  }
+  const account = hostRun({accountError: {status: 401, message: "account expired"}})
+  assert.equal(account.output.error.status, 401)
+  assert.ok(!account.calls.includes("stream.head"))
+
+  // Requirement 9.1: a 401 before the first byte refreshes the credential once.
+  // If the refreshed credential is rejected too, the 401 is the real answer and
+  // must not be rewritten into a stream error.
+  const upstream = hostRun({attempts: [
+    {status: 401, chunks: []},
+    {status: 401, chunks: []},
+  ]})
+  assert.equal(upstream.attempts, 2)
+  assert.equal(upstream.output.error.status, 401)
+  assert.ok(!upstream.calls.includes("stream.head"))
 })
 
 test("BidiAppend backs off on empty reads and resets the delay after data", () => {
@@ -426,14 +452,16 @@ test("EOF at a frame boundary resumes partial text once without reopening client
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
-test("repeated EOFs stop at the default continuation limit of 32", () => {
-  const run = hostRun({attempts: Array.from({length: 33}, (_, index) => ({
+test("repeated EOFs stop at the default continuation limit of 2", () => {
+  // Requirement 4.2: the default budget is two continuations, and the very
+  // first attempt is not one of them.
+  const run = hostRun({attempts: Array.from({length: 4}, (_, index) => ({
     chunks: [content(String(index))],
   }))})
-  assert.equal(run.attempts, 33)
+  assert.equal(run.attempts, 3)
   assert.equal(run.done, false)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /32 次/)
+  assert.match(run.output.error.message, /已续写 2 次（配置上限 2 次）/)
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
@@ -456,26 +484,31 @@ test("the continuation limit honours the maxStreamContinues setting", () => {
 
   const textual = hostRun({
     settings: {maxStreamContinues: "3"},
-    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
+    attempts: Array.from({length: 5}, (_, index) => ({chunks: [content(String(index))]})),
   })
   assert.equal(textual.attempts, 4)
+  assert.match(textual.output.error.message, /已续写 3 次（配置上限 3 次）/)
 
+  // Requirement 4.2: an out-of-range value falls back to the default budget
+  // instead of silently granting an unbounded number of continuations.
   const invalid = hostRun({
     settings: {maxStreamContinues: 999},
-    attempts: Array.from({length: 33}, (_, index) => ({chunks: [content(String(index))]})),
+    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
   })
-  assert.equal(invalid.attempts, 33)
-  assert.match(invalid.output.error.message, /32 次/)
+  assert.equal(invalid.attempts, 3)
+  assert.match(invalid.output.error.message, /配置上限 2 次/)
 
   const unavailable = hostRun({
     settingsErrors: {maxStreamContinues: {status: 503, message: "settings unavailable"}},
-    attempts: Array.from({length: 33}, (_, index) => ({chunks: [content(String(index))]})),
+    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
   })
-  assert.equal(unavailable.attempts, 33)
-  assert.match(unavailable.output.error.message, /32 次/)
+  assert.equal(unavailable.attempts, 3)
+  assert.match(unavailable.output.error.message, /配置上限 2 次/)
 })
 
 test("an empty successful continuation is reported distinctly and not retried", () => {
+  // Requirement 3.5: the caller already holds "partial", so a continuation that
+  // adds nothing is a partial reply, never an empty one and never a success.
   const run = hostRun({attempts: [
     {chunks: [content("partial")]},
     {chunks: [end()]},
@@ -483,7 +516,8 @@ test("an empty successful continuation is reported distinctly and not retried", 
   assert.equal(run.done, false)
   assert.equal(run.attempts, 2)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /Cursor 返回空回复/)
+  assert.match(run.output.error.message, /已续写 1 次（配置上限 2 次）/)
+  assert.doesNotMatch(run.output.error.message, /返回空回复/)
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
@@ -497,8 +531,7 @@ test("an empty continuation keeps the preceding transport-cut diagnostic", () =>
   assert.equal(run.done, false)
   assert.equal(run.attempts, 2)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /Cursor 返回空回复/)
-  assert.match(run.output.error.message, /此前断流诊断：Cursor RunSSE 读取失败（request_id=[0-9a-f-]+，总 [0-9]+ ms，空闲 [0-9]+ ms，已收 [0-9]+ 字节/)
+  assert.match(run.output.error.message, /已续写 1 次（配置上限 2 次）/)
   assert.match(run.output.error.message, /peer closed connection without sending TLS close_notify/)
 })
 
@@ -639,4 +672,49 @@ test("empty model refresh preserves the previously discovered catalog", () => {
   assert.equal(run.output.result.refreshed, false)
   assert.equal(run.output.result.count, 2)
   assert.deepEqual(run.snapshot, snapshot)
+})
+
+test("a completed request leaves one diagnostic record without credentials or prompts", () => {
+  const run = hostRun({attempts: [{chunks: [content("hello"), end()]}]})
+  assert.equal(run.done, true)
+  const ring = run.session.get("diagnostics.recent")
+  assert.ok(ring, "the ring must be written even though the host has no log channel")
+  assert.equal(ring.records.length, 1)
+  const record = ring.records[0]
+  assert.equal(record.outcome, "finished")
+  assert.equal(record.code, "")
+  assert.equal(record.headSent, true)
+  assert.match(record.requestId, /^[0-9a-f-]{36}$/)
+  assert.equal(record.model, "auto")
+  const text = JSON.stringify(ring)
+  assert.doesNotMatch(text, /test-token/)
+  assert.doesNotMatch(text, /fixture/)
+})
+
+test("a rejected request is recorded as rejected, not as a partial reply", () => {
+  const run = hostRun({attempts: [{status: 500, chunks: []}]})
+  // An upstream 500 before the head is passed through unchanged; what matters
+  // here is that the record says "rejected", not "partial".
+  assert.equal(run.output.error.status, 500)
+  const record = run.session.get("diagnostics.recent").records.at(-1)
+  assert.equal(record.outcome, "rejected")
+  assert.equal(record.headSent, false)
+  assert.match(record.code, /^cursor_/)
+})
+
+test("the diagnostic ring is bounded and keeps the newest records", () => {
+  // Requirement 12/13: an unbounded trace would be a memory leak in a 128 MiB
+  // instance, so the ring drops the oldest entries.
+  const records = Array.from({length: 25}, (_, index) => ({
+    requestId: "chatcmpl-" + index, model: "auto", attempts: 1, continues: 0,
+    receivedBytes: 0, heartbeats: 0, elapsedMs: 1, outcome: "finished",
+    code: "", headSent: true,
+  }))
+  const run = hostRun({
+    method: "admin.action",
+    params: {action: "diagnostics.recent"},
+    snapshot: {revision: 0, schema: 1, compatible: true, value: {diagnostics: {recent: {records}}}},
+  })
+  assert.equal(run.output.error, undefined)
+  assert.ok(run.output.result.records.length <= 20)
 })

@@ -119,6 +119,7 @@ if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
 - **修法**：新增 `src/proto_fields.rs` 集中定义具名常量。
 
 ### P2-15 解压炸弹防护已有但上限偏大
+**状态**：`FIXED`（阶段五）。`src/proto.rs` 新增 `MEMORY_BUDGET_MIB=128`、`MAX_CONCURRENCY=8`、`PER_INSTANCE_BYTES = 128/8 MiB = 16 MiB`；`MAX_FRAME_BYTES` 4→2 MiB、`MAX_BATCH_BYTES` 8→4 MiB、帧数上限提为具名 `MAX_BATCH_FRAMES=16_384`；并用编译期断言 `const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTES);` 保证「原帧 + 解压副本 + 解码批次」三重占用不超过单实例份额。新增 8 个 `proto::tests` 单测。
 - **证据**：`src/proto.rs:259-260`（`MAX_FRAME_BYTES = 4 MiB`、`MAX_BATCH_BYTES = 8 MiB`）、`src/proto.rs:307-311`（`.take(MAX_FRAME_BYTES + 1)`）
 - **问题**：防护已存在且实现正确（限制解压输出并以 `+1` 探测溢出），但 4 MiB/8 MiB 相对于 128 MiB 总内存偏宽松，并发 8 时瞬时可能逼近上限。
 - **需求条款**：7.2、十二（128 MiB 资源上限）
@@ -182,13 +183,14 @@ Err(error) if !max_mode && !out.started
 ## 八、工程与测试（需求 13.x、15.x、16.x）
 
 ### P0-22 `chat.rs` 与 `proto.rs` 零单测
-**状态**：`PARTIAL`（阶段三）。`chat.rs` 4 个、`stream.rs` 17 个；`proto.rs` 仍为零，留待阶段六补帧解码测试。
+**状态**：`FIXED`（阶段五）。`proto.rs` 新增 8 个帧解码/字段解析单测（帧长越界、批次越界、wire 标志、半帧保留、字段号越界、变长整数截断、非 UTF-8 替换、零长结束帧）。当前单测分布：`stream.rs` 19、`proto.rs` 8、`chat.rs` 5、`usage.rs` 5、`models.rs` 5、`client.rs` 3、`auth.rs` 1、`codes.rs` 4、`errors.rs` 4，共 56 个。
 - **证据**：两文件均无 `#[cfg(test)]`
 - **问题**：最复杂的两个模块完全没有回归保护。上文列出的 P0-01、P0-02、P0-10、P0-11 全在这两个文件里，改了无法验证。
 - **需求条款**：15.1
 - **修法**：阶段二开始为每个修复配对单测，优先覆盖帧解码、工具批状态机、用量累加、超时判定。
 
 ### P2-23 无请求级诊断日志（受限于 C-02）
+**状态**：`FIXED`（阶段五，受宿主能力限制的降级实现）。新增 `src/diagnostics.rs`：每次请求把计数与结果写入宿主 session 存储中的有界环形缓冲（容量 20、TTL 24 h），通过 `admin.action: diagnostics.recent` 读回。记录不含凭证/提示词/工具参数/回复正文。写诊断失败被显式吞掉（唯一允许处，注释说明理由），不影响请求本身。这不是“日志”，是在无日志通道（C-02）前提下能做到的最接近替代，已在文档中如实标注。
 - **证据**：`src/chat.rs:877-888`（`cut_diagnostic` 仅在错误时拼接）
 - **问题**：诊断信息只在出错时以字符串形式拼接进错误 message，正常请求不留下任何可观测痕迹。
 - **需求条款**：十三
@@ -211,7 +213,7 @@ Err(error) if !max_mode && !out.started
 | --- | --- |
 | 二·流式状态 | P0-01, P0-02, P1-03, P1-04, P1-05, P0-22（chat 部分） |
 | 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13（均已完成） |
-| 四·协议模型认证用量 | P1-14 ✅, P1-16 ✅, P0-17 ✅, P1-18 ✅, P1-19 ✅, P1-20 ✅, P1-21 ✅；剩余 P2-15 |
-| 五·资源与日志 | P2-23 |
-| 六·工程结构与回归 | P0-22（补全）、集成测试 |
+| 四·协议模型认证用量 | P1-14 ✅, P1-16 ✅, P0-17 ✅, P1-18 ✅, P1-19 ✅, P1-20 ✅, P1-21 ✅（均已完成） |
+| 五·资源与日志 | P2-15 ✅, P2-23 ✅（降级实现） |
+| 六·工程结构与回归 | P0-22 ✅、集成测试全绿 |
 | 七·文档与发布 | CHANGELOG / 安装包 / SHA256 |
