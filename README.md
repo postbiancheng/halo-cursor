@@ -38,7 +38,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：24 个问题的证据行号、需求条款、修法与状态 |
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
 | [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
-| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：59 单测 + 44 集成测试分布、A/B 对照、问题与测试对照 |
+| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：62 单测 + 45 集成测试分布、A/B 对照、问题与测试对照 |
 | [docs/12-before-after.md](docs/12-before-after.md) | 整改前后对照与兼容性确认 |
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
@@ -75,7 +75,7 @@ rustup toolchain install --no-self-update
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.2.0.zip"
+zip_path = "dist/agent2api-wasm-halo-cursor-0.2.1.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -92,12 +92,13 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 ## 版本摘要
 
+- **0.2.1**：修复宿主契约违例——`classify` 的 `upstream_code` 此前输出 gRPC 状态**名字**（空串时触发宿主 `invalid type: string "", expected i64`，整条分类被丢弃、真实错误被覆盖并重试 3 次），现改为数字码或 `null` 并透传 `reset_at`；启用单次生成 10 分钟时间预算，仅作续接闸门、绝不当下载超时；打包脚本改为可复现 zip。新增 62 个单测与 45 个 WASM 集成测试。
 - **0.2.0**：稳定性整改版，不加功能。流式状态拆为五类类型化状态（会话/单次尝试/续接/工具调用/用量），首包超时改为每次上游请求独立计时，心跳失败独立记账不再等同业务失败；六类期限彼此独立，结束原因收敛为 11 种枚举经单一决策函数判定，不再用补发 `[DONE]` 掩盖异常；续接上限默认 32→2、上限 5，续接前校验请求体大小并按增量回填上下文；工具批只认声明计数、参数解析失败不再回退 `{}`、工具 ID 确定性生成；proto 字段号集中管理，单实例内存上界经编译期断言；错误码收敛为 13 类 21 个常量；模型不再静默替换（未知模型原样转发并附 `notice`），Max Mode 与 Grok Bot 用量查询改为显式设置（默认关闭），JWT 过期判断降级为提示并以 401 为权威；用量查询区分「未查询」「查询失败」「额度耗尽」；新增请求级诊断环 `admin.action: diagnostics.recent`；新增 59 个单测与 44 个 WASM 集成测试。
 - **0.1.13**：断流续写上限改为可配置设置（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写），续写判定纳入宿主流空闲超时，断流错误附带 request_id、耗时、字节数与心跳诊断。
 - **0.1.12**：统一 Rust 1.100.0 和锁定构建，改用 `time` 解析用量与限流时间，CI 增加 WASM、安装包校验及标签触发的发布。

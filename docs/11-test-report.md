@@ -1,35 +1,35 @@
-# 测试报告（0.2.0）
+# 测试报告（0.2.1）
 
 ## 一、总览
 
 | 层级 | 数量 | 结果 | 命令 |
 | --- | --- | --- | --- |
-| Rust 单元测试 | 59 | 全通过 | `cargo test --locked --all-targets` |
-| WASM 集成测试 | 44 | 全通过 | `node --test tests/forward-wasm.mjs` |
+| Rust 单元测试 | 62 | 全通过 | `cargo test --locked --all-targets` |
+| WASM 集成测试 | 45 | 全通过 | `node --test tests/forward-wasm.mjs` |
 | 格式检查 | — | 通过 | `cargo fmt --all -- --check` |
 | 静态检查（host） | — | 0 warning | `cargo clippy --locked --all-targets -- -D warnings` |
 | 静态检查（wasm32） | — | 0 warning | `cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings` |
 | 真实请求冒烟 | 7 项检查 | 全通过 | `./scripts/smoke-local.sh` |
 
-基线（0.1.13）为 14 个单测、1 个 WASM 集成测试文件；本次新增 45 个单测、43 个集成测试。
+基线（0.1.13）为 14 个单测、1 个 WASM 集成测试文件。0.2.0 新增 45 个单测、43 个集成测试；0.2.1 又追加 3 个单测（`errors` 2 个、`stream` 1 个）与 1 个集成测试（`classify` 契约）。
 
 ## 二、单元测试分布
 
 | 模块 | 数量 | 覆盖重点 |
 | --- | --- | --- |
-| `src/stream.rs` | 19 | 首包计时作用域、六类期限独立、结束判定全分支、续接边界、工具批计数、用量下限、会话游标 |
+| `src/stream.rs` | 20 | 首包计时作用域、六类期限独立、结束判定全分支、续接边界、工具批计数、用量下限、会话游标 |
 | `src/proto.rs` | 8 | 帧长越界、批次越界、wire 标志、半帧保留、字段号越界、变长整数截断、非 UTF-8 替换、零长结束帧 |
 | `src/chat.rs` | 5 | 参数解析拒绝非法 JSON、六类期限独立、续接判定不被转成失败、401 刷新只一次且只在首字节前 |
 | `src/usage.rs` | 6 | 套餐窗口、On-demand、赠金、Grok Bot、可选来源失败记账 |
 | `src/models.rs` | 5 | 目录解析、variant 选择、未知模型标记 unlisted |
 | `src/codes.rs` | 5 | 每个码归入已知分类、前缀与唯一性、每个分类至少一个码、kind 映射 |
-| `src/errors.rs` | 4 | retry-after 解析、鉴权/额度/内容分类、重试策略、宿主资源上限独立分类 |
+| `src/errors.rs` | 6 | retry-after 解析、鉴权/额度/内容分类、重试策略、宿主资源上限独立分类、**分类信封类型符合宿主契约**、gRPC 名字映射与未知名字留 null |
 | `src/client.rs` | 3 | JWT 过期提示钳制、已过期不被推入未来、无有效载荷返回空 |
 | `src/diagnostics.rs` | 3 | 记录序列化往返、环有界、结果分类 |
 | `src/auth.rs` | 1 | 公开账号视图不泄露密钥 |
-| 合计 | **59** | |
+| 合计 | **62** | |
 
-## 三、集成测试覆盖（44 项）
+## 三、集成测试覆盖（45 项）
 
 WASM 集成测试通过自建宿主桩（`hostRun`）在真实 WASM 二进制上跑完整转发路径。按主题分组：
 

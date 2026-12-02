@@ -202,14 +202,23 @@ Err(error) if !max_mode && !out.started
 - **问题**：`agent_url` 服务于 Cursor 原生双向流方案，本插件走 HTTP 兼容路径后已无调用点，仅靠 `#[allow(dead_code)]` 存活；其常量指向的 `agentn.global.api5.cursor.sh` 仍留在 origins 白名单里，等于给一个永不使用的域名保留了网络许可。`www.cursor.com` 同样无任何代码引用。
 - **需求条款**：九（域名最小权限）、十五（工程结构）
 - **修法**：删除死函数与常量；origins 只保留真正会被请求的两个域。`src/auth.rs:149` 的 `allowed_hosts` 保留 `authenticator.cursor.sh`——它约束的是宿主登录 UI 的外部浏览器跳转，不是插件自身请求，二者不可互推（见 `docs/01-baseline-audit.md` C-08）。
+## 九、0.2.1 追加（宿主日志发现）
+
+### N-01 `classify` 的 `upstream_code` 类型违反宿主契约（P0）
+**状态**：`FIXED`（0.2.1）。`src/errors.rs` 新增 `class()` / `grpc_code()` / `reset_hint()`，8 个返回点全部改为「gRPC 数字码或 `null`」并透传 `reset_at`。测试：`errors::tests::classification_envelope_matches_the_host_types`、`errors::tests::grpc_names_map_to_numbers_and_unknown_names_stay_null`、WASM 集成 `classify returns the host envelope types, never a string code`。
+- **证据**：0.1.13 与 0.2.0 的 `src/errors.rs` 五处 `"upstream_code": code`，其中 `code = code_text(body)` 是**字符串**；宿主 `RawClassification` 的字段类型是 `Option<i64>`（宿主二进制内 `struct RawClassification with 5 elements`、`struct ErrorMetadata with 6 elements`，字段名 `upstreamCoderesetAtcredentialScoperetryAfterSecs`）。
+- **问题**：上游未带 code 时输出空串 `""`，宿主 serde 报 `插件返回的错误分类无法解析：invalid type: string "", expected i64`，整条分类被丢弃 → 真实错误被宿主通用文案覆盖，且按 `retry_then_switch` 重试 3 次。宿主 `requests` 表 `row_id=8059`（`2026-12-02 18:16:01`，`cursor/auto`）：502、135 552 ms、`first_response_ms` NULL。同类错误也见于 halo-codex `row_id=6942`。
+- **需求条款**：11「13 类错误码统一」与宿主 ABI 契约
+- **修法**：`upstream_code` 只输出整数或 `null`；未识别的 gRPC 名字输出 `null`，不臆造数字。
+
 ## 汇总
 
 | 严重度 | 数量 | 编号 |
 | --- | --- | --- |
-| P0 | 8 | 01, 02, 06, 07, 10, 11, 17, 22 |
+| P0 | 9 | 01, 02, 06, 07, 10, 11, 17, 22, N-01 |
 | P1 | 12 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21 |
 | P2 | 4 | 13, 15, 23, 24 |
-| 合计 | 24 | |
+| 合计 | 25 | 0.1.13 基线 24 项 + 0.2.1 由宿主日志追加 N-01 |
 
 ## 实施顺序
 

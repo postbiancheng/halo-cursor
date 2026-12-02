@@ -1,4 +1,4 @@
-# 未解决问题与能力限制清单（0.2.0）
+# 未解决问题与能力限制清单（0.2.1）
 
 本文件如实列出**本轮整改后仍然存在**的问题。区分三类：
 
@@ -36,8 +36,6 @@
 
 | 项 | 说明 | 为何未做 |
 | --- | --- | --- |
-| `recovery_budget_ms` 未启用 | `Timeouts` 有该字段但为 `None`，总体预算未强制 | 需求 3.4 要求「不得把总体预算当 RunSSE 下载超时」；开启需先确定合理预算值，缺少真实长流分布数据，贸然启用会误杀合法长流。已留字段与接线点，可后续开启 |
-| `pack.sh` 的 zip 不可复现 | 每次重打包 zip SHA256 变化（wasm 哈希恒定） | 改动会影响已发布产物的校验方式；已在 `docs/10` 明确「以 wasm 哈希 + git_commit 为准」 |
 | 单实例内并发 | 未测试也未支持 | 宿主按 `concurrency: 8` 起**多实例**，单实例内并发不在 ABI 契约内 |
 | 登录流程端到端自动化 | 未做 | 需要人工在浏览器完成 OAuth，无法自动化；`allowed_hosts` 已保留完整清单 |
 | 真实上游异常路径 | 无法按需复现 | 31 秒 close_notify、容量错误、Max Mode 错误都是概率性的；由桩测试覆盖，已在 `docs/10` 明确区分「真实已验证」与「仅桩验证」 |
@@ -57,4 +55,14 @@
 - 24 个已确认问题全部修复，无未处理的 P0。
 - A 类 8 项是第三方限制，全部有明确降级方案且已在文档中如实标注，未把降级说成根因修复。
 - B 类 6 项是有意取舍，代价逐条写明。
-- C 类 6 项未做，原因逐条写明，其中 `recovery_budget_ms` 与 zip 可复现性是最值得后续跟进的两项。
+- C 类 4 项未做，原因逐条写明。
+- 0.2.1 追平了 0.2.0 结论里点名的两项后续跟进（`recovery_budget_ms`、zip 可复现），并修掉一个当时没被发现的宿主契约违例（见 F 节）。
+
+## F. 0.2.1 新增修复（0.2.0 之后发现）
+
+| 项 | 问题 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| **N-01 契约违例（P0）** | `errors::classify` 把 gRPC 状态**名字**写进 `upstream_code`。宿主按 `Option<i64>` 反序列化，收到空串 `""` 时报 `插件返回的错误分类无法解析：invalid type: string "", expected i64`，**丢弃整个分类**并改用宿主文案重试 3 次。宿主 `requests` 表 row_id=8059（`2026-12-02 18:16:01`，model `cursor/auto`）正是此错：502、135 552 ms、first_response_ms 为 NULL。同一错误也出现在 halo-codex 的 row_id=6942，属共同违反的宿主契约，非 cursor 独有。 | `src/errors.rs` 新增 `class()` 统一封装：`upstream_code` 走 `grpc_code()`（17 个标准 gRPC 名字→数字，**未识别即 null**，不臆造），新增 `reset_hint()` 从 body 提取 `reset_at/resetAt`。8 个返回点全部改走 `class()`。 | `cargo test` 62 passed（含 `classification_envelope_matches_the_host_types`、`grpc_names_map_to_numbers_and_unknown_names_stay_null`）；`tests/forward-wasm.mjs` 45 passed（含 `classify returns the host envelope types, never a string code`） |
+| `recovery_budget_ms` | 字段恒为 `None`，形同死配置 | 改为 `Some(600_000)`（10 分钟），**只做续接闸门，绝不当下载超时**（需求 3.4）。`RecoveryState` 增 `started_at_ms`/`budget_exhausted`，`note_now()` 在 forward 循环里推进，`can_continue()` 读该标志。长流实测最长 60.8 s，600 s 不会误杀。 | 单测 `the_generation_budget_gates_continuation_only`（599 999 ms 不耗尽 / 600 000 ms 耗尽）；真实长流 46.7 s 仍单条流完成 |
+| zip 不可复现 | `zip -r` 遍历目录，entry mtime 与顺序漂移 | `scripts/pack.sh` 用 `git log -1 --pretty=%ct` 定 mtime、显式有序 `ENTRIES`、`touch -t` 后 `zip -X` | 同提交连跑两次 SHA256 完全一致（`32004295…5834d`） |
+| 死配置 | `Timeouts.tool_count_wait_ms` 在删掉静默兜底后无读取点 | 删除字段 | clippy `-D warnings` 双目标干净 |

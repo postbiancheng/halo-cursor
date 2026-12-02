@@ -32,9 +32,24 @@ cp -f pack.json wasm.json "$OUT_DIR/"
 rm -rf "${OUT_DIR}/assets"
 cp -R assets "${OUT_DIR}/assets"
 
+# Reproducible archive: pin every entry mtime to the commit timestamp and pass an
+# explicit sorted entry list, so rebuilding the same commit produces a
+# byte-identical zip on the same platform. Cross-platform hashes still differ,
+# because the wasm bytes themselves differ between toolchain targets.
+SOURCE_EPOCH="$(git log -1 --pretty=%ct)"
+if date -u -d "@${SOURCE_EPOCH}" +%Y%m%d%H%M >/dev/null 2>&1; then
+  STAMP="$(date -u -d "@${SOURCE_EPOCH}" +%Y%m%d%H%M.%S)"
+else
+  STAMP="$(date -u -r "${SOURCE_EPOCH}" +%Y%m%d%H%M.%S)"
+fi
+ENTRIES=(assets assets/halo-cursor.svg assets/logo.svg halo-cursor.wasm pack.json wasm.json)
 PACK_TMP="$(mktemp -d "${OUT_DIR}/.pack.XXXXXX")"
 trap 'rm -rf "$PACK_TMP"' EXIT
-(cd "$OUT_DIR" && zip -q -X -r "$PACK_TMP/$(basename "$ZIP")" pack.json wasm.json halo-cursor.wasm assets)
+(
+  cd "$OUT_DIR"
+  TZ=UTC touch -t "$STAMP" "${ENTRIES[@]}"
+  zip -q -X "$PACK_TMP/$(basename "$ZIP")" "${ENTRIES[@]}"
+)
 mv -f "$PACK_TMP/$(basename "$ZIP")" "$ZIP"
 (
   cd "$OUT_DIR"

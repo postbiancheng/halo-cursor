@@ -35,16 +35,12 @@ pub struct Timeouts {
     pub stream_idle_ms: i64,
     /// Uplink heartbeat cadence.
     pub heartbeat_ms: i64,
-    /// Diagnostic only. Requirement 5.2 forbids closing a tool batch on
-    /// silence, so this value never ends a batch; it is kept so the timeout
-    /// table stays a complete record of the deadlines the plugin reasons about.
-    pub tool_count_wait_ms: i64,
     /// BidiAppend acknowledgement budget.
     pub append_timeout_ms: u64,
-    /// Soft ceiling on one generation (all attempts plus continuations). None
-    /// means no wall-clock cap: long streams must not be killed by a budget
-    /// that was meant for retries. It is a diagnostic threshold, never passed to
-    /// the host as a download timeout.
+    /// Soft ceiling on one generation: once a generation has been running this
+    /// long, no further continuation is opened. It only gates continuation; it
+    /// is never handed to the host as a download timeout, so a long healthy
+    /// stream still runs to completion.
     pub recovery_budget_ms: Option<i64>,
     /// How many consecutive unconfirmed heartbeats may be retried before the
     /// stream is declared unusable.
@@ -373,6 +369,11 @@ pub struct RecoveryState {
     pub last_cut: Option<String>,
     /// Size of the first request body, the baseline for growth checks.
     pub first_body_bytes: usize,
+    /// Generation start, in host milliseconds, for the soft budget.
+    pub started_at_ms: i64,
+    /// Set by note_now once the generation outlived the soft budget, so
+    /// continuation stops without any single download being cut short.
+    pub budget_exhausted: bool,
 }
 
 impl RecoveryState {
@@ -382,12 +383,33 @@ impl RecoveryState {
             attempts: 0,
             last_cut: None,
             first_body_bytes,
+            started_at_ms: 0,
+            budget_exhausted: false,
         }
     }
 
-    /// Continuation is allowed only below the effective cap.
+    /// Anchors the generation start so the soft budget can be measured. Tests
+    /// that model no wall clock simply keep the default.
+    pub fn starting_now(mut self, now_ms: i64) -> Self {
+        self.started_at_ms = now_ms;
+        self
+    }
+
+    /// Records that the generation outlived its budget. Called once per loop
+    /// turn; it never aborts the in-flight stream, only later continuations.
+    pub fn note_now(&mut self, timeouts: &Timeouts, now_ms: i64) {
+        let Some(budget) = timeouts.recovery_budget_ms else {
+            return;
+        };
+        if self.started_at_ms > 0 && now_ms.saturating_sub(self.started_at_ms) >= budget {
+            self.budget_exhausted = true;
+        }
+    }
+
+    /// Continuation is allowed only below the effective cap and while the
+    /// generation is still inside its soft budget.
     pub fn can_continue(&self, timeouts: &Timeouts) -> bool {
-        self.continues < timeouts.max_continues
+        self.continues < timeouts.max_continues && !self.budget_exhausted
     }
 
     /// Refuses a continuation whose transcript outgrew the permitted bound.
@@ -520,9 +542,8 @@ impl Timeouts {
             first_output_ms: 60_000,
             stream_idle_ms: 90_000,
             heartbeat_ms: 5_000,
-            tool_count_wait_ms: 30_000,
             append_timeout_ms: 60_000,
-            recovery_budget_ms: None,
+            recovery_budget_ms: Some(600_000),
             heartbeat_retries: 1,
             max_attempts: 3,
             max_continues: 2,
@@ -820,6 +841,37 @@ mod tests {
         let recovery = RecoveryState::new(1000);
         assert!(recovery.body_allows(1000 + 256 * 1024, &timeouts()));
         assert!(!recovery.body_allows(5 * 1024 * 1024, &timeouts()));
+    }
+
+    #[test]
+    fn the_generation_budget_gates_continuation_only() {
+        // Requirement 3.4: a single wall-clock budget must not act as the
+        // download timeout. It stops *continuation*; the stream itself is never
+        // cut by it, which is why the deadline table keeps them separate.
+        let timeouts = Timeouts::production();
+        assert_eq!(timeouts.recovery_budget_ms, Some(600_000));
+        let mut recovery = RecoveryState::new(1024).starting_now(1_000);
+        recovery.note_now(&timeouts, 1_000 + 599_999);
+        assert!(!recovery.budget_exhausted);
+        assert!(recovery.can_continue(&timeouts));
+        recovery.note_now(&timeouts, 1_000 + 600_000);
+        assert!(recovery.budget_exhausted);
+        assert!(!recovery.can_continue(&timeouts));
+
+        // With no budget the continuation cap alone decides.
+        let unbounded = Timeouts {
+            recovery_budget_ms: None,
+            ..timeouts
+        };
+        let mut free = RecoveryState::new(1024).starting_now(1_000);
+        free.note_now(&unbounded, 1_000 + 86_400_000);
+        assert!(!free.budget_exhausted);
+        assert!(free.can_continue(&unbounded));
+
+        // A state with no start (pure unit tests) never trips the budget.
+        let mut unstamped = RecoveryState::new(1024);
+        unstamped.note_now(&timeouts, i64::MAX / 4);
+        assert!(!unstamped.budget_exhausted);
     }
 
     #[test]

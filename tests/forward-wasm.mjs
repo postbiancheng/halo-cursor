@@ -788,3 +788,33 @@ test("a second request keeps its own diagnostics record and model", () => {
   assert.equal(records[1].model, "gpt-5")
   assert.ok(records.every((record) => record.outcome === "finished"))
 })
+test("classify returns the host envelope types, never a string code", () => {
+  // Host contract: it deserialises the classification into a struct whose
+  // upstream_code and reset_at are Option<i64>. Emitting the gRPC status *name*
+  // there made the host drop the whole classification and report
+  // "插件返回的错误分类无法解析：invalid type: string \"\", expected i64"
+  // (host request log 2026-12-02 18:16:01, model cursor/auto).
+  const cases = [
+    {status: 502, body: {error: {code: "resource_exhausted", message: "Error"}}},
+    {status: 429, body: {error: {message: "slow down"}, reset_at: 1796206727207}},
+    {status: 502, body: {error: {message: "no code at all"}}},
+  ]
+  for (const params of cases) {
+    const {result} = hostRun({method: "classify", params}).output
+    assert.ok(
+      result.upstream_code === null || Number.isInteger(result.upstream_code),
+      `upstream_code must be an integer or null, got ${JSON.stringify(result.upstream_code)}`,
+    )
+    assert.ok(
+      result.reset_at === null || Number.isInteger(result.reset_at),
+      `reset_at must be an integer or null, got ${JSON.stringify(result.reset_at)}`,
+    )
+    assert.equal(typeof result.message, "string")
+    assert.equal(typeof result.kind, "string")
+    assert.equal(typeof result.status, "number")
+  }
+  // resource_exhausted is gRPC status 8; a body without a code stays null.
+  assert.equal(hostRun({method: "classify", params: cases[0]}).output.result.upstream_code, 8)
+  assert.equal(hostRun({method: "classify", params: cases[2]}).output.result.upstream_code, null)
+  assert.equal(hostRun({method: "classify", params: cases[1]}).output.result.reset_at, 1796206727207)
+})

@@ -203,13 +203,13 @@ pub fn classify(status: u16, body: &Value) -> Value {
     // prefixed form or the bare kind without changing the classification.
     let reported = codes::canonical(&code);
     if reported == codes::PARTIAL_STREAM || raw.contains("Cursor 流已输出后中断") {
-        return json!({"kind":"partial_stream","status":failed,"message":raw});
+        return class("partial_stream", failed, raw, &code, body);
     }
     if reported == codes::APPEND_UNCONFIRMED || raw.contains("Cursor BidiAppend 确认失败") {
-        return json!({"kind":"append_unconfirmed","status":failed,"message":raw});
+        return class("append_unconfirmed", failed, raw, &code, body);
     }
     if reported == codes::PLUGIN_RESOURCE_LIMIT || lower.contains("wasm 插件计算额度耗尽") {
-        return json!({"kind":"plugin_resource_limit","status":failed,"message":raw});
+        return class("plugin_resource_limit", failed, raw, &code, body);
     }
 
     if status == 401
@@ -222,12 +222,13 @@ pub fn classify(status: u16, body: &Value) -> Value {
         || lower.contains("unauthenticated")
         || lower.contains("access token") && (lower.contains("expir") || lower.contains("invalid"))
     {
-        return json!({
-            "kind": "token_expired",
-            "status": 401,
-            "message": format!("Cursor 登录已失效：{raw}"),
-            "upstream_code": code,
-        });
+        return class(
+            "token_expired",
+            401,
+            format!("Cursor 登录已失效：{raw}"),
+            &code,
+            body,
+        );
     }
 
     // Cursor sometimes wraps client-version gates as resource_exhausted.
@@ -235,12 +236,13 @@ pub fn classify(status: u16, body: &Value) -> Value {
         || lower.contains("no longer supported")
         || lower.contains("please update")
     {
-        return json!({
-            "kind": "client_version",
-            "status": failed,
-            "message": format!("Cursor 要求更新客户端版本：{raw}"),
-            "upstream_code": code,
-        });
+        return class(
+            "client_version",
+            failed,
+            format!("Cursor 要求更新客户端版本：{raw}"),
+            &code,
+            body,
+        );
     }
 
     let contains_any = |parts: &[&str]| parts.iter().any(|part| lower.contains(part));
@@ -259,12 +261,19 @@ pub fn classify(status: u16, body: &Value) -> Value {
     let overloaded = (code == "resource_exhausted" && !quota && !rate)
         || contains_any(&["model is overloaded", "at capacity", "capacity exhausted"]);
     if quota || rate || overloaded {
-        return json!({
-            "kind": if quota { "quota_limited" } else if rate { "rate_limited" } else { "capacity" },
-            "status": if overloaded { 503 } else { 429 },
-            "message": format!("Cursor 上游限制：{raw}"),
-            "upstream_code": code,
-        });
+        return class(
+            if quota {
+                "quota_limited"
+            } else if rate {
+                "rate_limited"
+            } else {
+                "capacity"
+            },
+            if overloaded { 503 } else { 429 },
+            format!("Cursor 上游限制：{raw}"),
+            &code,
+            body,
+        );
     }
 
     let blocked = ["content", "safety", "refused to serve", "policy", "blocked"]
@@ -276,12 +285,13 @@ pub fn classify(status: u16, body: &Value) -> Value {
             || lower.contains("safety"));
 
     if blocked || code == "invalid_argument" && lower.contains("content") {
-        return json!({
-            "kind": "content_blocked",
-            "status": failed,
-            "message": format!("Cursor 内容策略拒绝：{raw}"),
-            "upstream_code": code,
-        });
+        return class(
+            "content_blocked",
+            failed,
+            format!("Cursor 内容策略拒绝：{raw}"),
+            &code,
+            body,
+        );
     }
 
     let detail = if code.is_empty() {
@@ -289,12 +299,66 @@ pub fn classify(status: u16, body: &Value) -> Value {
     } else {
         format!("{code}: {raw}")
     };
+    class(
+        if matches!(failed, 400 | 403 | 404 | 413 | 422) {
+            "request_invalid"
+        } else {
+            "fatal"
+        },
+        failed,
+        format!("Cursor 上游请求失败：{detail}"),
+        &code,
+        body,
+    )
+}
+
+/// Builds the classification envelope the host deserialises.
+///
+/// The host models it as RawClassification with upstream_code: Option<i64> and
+/// reset_at: Option<i64>. Reporting the gRPC status name in upstream_code made
+/// the host reject the whole classification with
+/// "插件返回的错误分类无法解析：invalid type: string "", expected i64", which
+/// replaced every real error with a generic wrapper and then retried three
+/// times. Numbers or null only.
+fn class(kind: &str, status: u16, message: String, code: &str, body: &Value) -> Value {
     json!({
-        "kind": if matches!(failed, 400 | 403 | 404 | 413 | 422) { "request_invalid" } else { "fatal" },
-        "status": failed,
-        "message": format!("Cursor 上游请求失败：{detail}"),
-        "upstream_code": code,
+        "kind": kind,
+        "status": status,
+        "message": message,
+        "upstream_code": grpc_code(code),
+        "reset_at": reset_hint(body),
     })
+}
+
+/// Canonical gRPC status numbers for the names Cursor puts in its error bodies.
+/// Names we do not recognise stay null: we never invent a code upstream did not
+/// send, and the raw body still reaches the host for diagnosis.
+fn grpc_code(code: &str) -> Option<i64> {
+    Some(match code.trim().to_ascii_lowercase().as_str() {
+        "canceled" | "cancelled" => 1,
+        "unknown" => 2,
+        "invalid_argument" => 3,
+        "deadline_exceeded" => 4,
+        "not_found" => 5,
+        "already_exists" => 6,
+        "permission_denied" => 7,
+        "resource_exhausted" => 8,
+        "failed_precondition" => 9,
+        "aborted" => 10,
+        "out_of_range" => 11,
+        "unimplemented" => 12,
+        "internal" => 13,
+        "unavailable" => 14,
+        "data_loss" => 15,
+        "unauthenticated" => 16,
+        _ => return None,
+    })
+}
+
+fn reset_hint(body: &Value) -> Option<i64> {
+    ["/reset_at", "/resetAt", "/error/reset_at", "/error/resetAt"]
+        .iter()
+        .find_map(|path| body.pointer(path).and_then(Value::as_i64))
 }
 
 fn reported_code(params: &Value) -> &str {
@@ -445,7 +509,7 @@ mod tests {
             &json!({"error":{"message":"Error","code":"resource_exhausted"}}),
         );
         assert_eq!(opaque["kind"], "capacity");
-        assert_eq!(opaque["upstream_code"], "resource_exhausted");
+        assert_eq!(opaque["upstream_code"], 8);
 
         let stale = classify(
             200,
@@ -472,6 +536,47 @@ mod tests {
             &json!({"message":"Blocked by safety system","code":"invalid_argument"}),
         );
         assert_eq!(blocked["kind"], "content_blocked");
+    }
+
+    #[test]
+    fn classification_envelope_matches_the_host_types() {
+        // The host deserialises classify() into a struct whose upstream_code and
+        // reset_at are Option<i64>. Emitting a string there used to discard the
+        // whole classification and surface "插件返回的错误分类无法解析" instead of
+        // the real error (host log 2026-12-02 18:16:01, cursor/auto).
+        let cases = [
+            json!({"error":{"message":"Error","code":"resource_exhausted"}}),
+            json!({"error":{"message":"Error"}}),
+            json!({"message":"boom","code":"some_future_code"}),
+            json!({"error":{"message":"slow down","code":"rate_limit_exceeded"},"reset_at":1234}),
+            json!("plain text failure"),
+        ];
+        for body in &cases {
+            let class = classify(502, body);
+            let code = &class["upstream_code"];
+            assert!(code.is_i64() || code.is_null(), "upstream_code={code}");
+            let reset = &class["reset_at"];
+            assert!(reset.is_i64() || reset.is_null(), "reset_at={reset}");
+            assert!(class["status"].is_u64());
+            assert!(class["message"].is_string());
+            assert!(class["kind"].is_string());
+        }
+        assert_eq!(classify(429, &cases[3])["reset_at"], 1234);
+    }
+
+    #[test]
+    fn grpc_names_map_to_numbers_and_unknown_names_stay_null() {
+        assert_eq!(grpc_code("resource_exhausted"), Some(8));
+        assert_eq!(grpc_code("UNAUTHENTICATED"), Some(16));
+        assert_eq!(grpc_code("unavailable"), Some(14));
+        // Unknown or empty names are not guessed.
+        assert_eq!(grpc_code("some_future_code"), None);
+        assert_eq!(grpc_code(""), None);
+        // The empty string is exactly what produced the host parse failure.
+        assert_eq!(
+            classify(502, &json!({"message":"x"}))["upstream_code"],
+            Value::Null
+        );
     }
 
     #[test]

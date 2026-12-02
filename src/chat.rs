@@ -694,7 +694,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         notice: model_note,
     };
     let mut context = RunContext::new(messages, &tools);
-    let mut recovery = RecoveryState::new(0);
+    let mut recovery = RecoveryState::new(0).starting_now(sdk::now());
     // Requirement 9.1: at most one credential refresh per generation, and only
     // while nothing has been streamed to the caller yet.
     let mut refreshed = false;
@@ -704,6 +704,10 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         // attempt, so the budget has to be charged here. Leaving it at zero
         // made `max_attempts` unenforceable.
         recovery.attempts += 1;
+        // Requirement 3.4: the generation budget is a *continuation* gate. It is
+        // charged here and never handed to the host as a download timeout, so a
+        // healthy long stream is untouched while a runaway generation stops.
+        recovery.note_now(&timeouts, sdk::now());
         let request_id = client::uuid_v4()?;
         headers["x-request-id"] = json!(&request_id);
         let first = context.build_run(&last, &model, &conv, max_mode, &params)?;
@@ -893,10 +897,15 @@ fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error 
         .as_deref()
         .map(|value| format!("；此前断流诊断：{value}"))
         .unwrap_or_default();
+    let budget = if recovery.budget_exhausted {
+        "；已达到单次生成的时间预算，不再续写（进行中的下载从未被该预算截断）"
+    } else {
+        ""
+    };
     Error::http(
         502,
         format!(
-            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}",
+            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}{budget}",
             recovery.continues, timeouts.max_continues
         ),
     )

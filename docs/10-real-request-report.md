@@ -199,3 +199,28 @@ SMOKE PASS
 ```
 
 **发布的产物本身**（而非本地构建）已验证：可安装、可认证、可列模型、可查用量、可转发短对话与 46.7 秒长流。跨平台哈希差异不影响功能。
+
+## 0.2.1 实测记录（2026-12-02 18:30–18:33）
+
+装 0.2.1 到本机宿主（`POST /api/plugins/install` 返回 200，落盘 `~/.agent2api/plugins/agent2api-wasm-halo-cursor/0.2.1/`，`pack.json` 的 version 为 `0.2.1`）后运行 `./scripts/smoke-local.sh`：
+
+```
+PROGRESS: 15.0s, 249 content deltas, 921 chars
+PROGRESS: 30.0s, 691 content deltas, 2747 chars
+PROGRESS: 45.4s, 692 content deltas, 2748 chars
+OK: plugin 0.2.1 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.483333333333334 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=2.61s, 1 content deltas
+OK: cursor/auto long chat: 47.4s one stream, 990 content deltas, 4223 chars
+SMOKE PASS
+```
+
+### classify 契约修复的验证程度（如实记录）
+
+- **可验证的部分**：`classify` 的返回信封已由两层测试锁定 —— Rust 单测 `classification_envelope_matches_the_host_types` 断言 `upstream_code`/`reset_at` 只为整数或 `null`；WASM 集成测试 `classify returns the host envelope types, never a string code` 走真实 ABI 导出调用同一方法。宿主二进制内 `struct RawClassification with 5 elements`、字段名 `upstreamCoderesetAtcredentialScoperetryAfterSecs`、以及宿主内置参考实现里的 `upstream_code: typeof code === "number" ? code : null` 共同确认契约。
+- **无法按需复现的部分**：那次 502 由真实上游错误触发（`row_id=8059`，`cursor/auto`，135 552 ms）。上游错误是概率性的，本地无法稳定制造；尝试用非法工具名等构造上游 400 时，上游直接忽略并正常返回 200，不进入错误分类路径。
+- **可观测的旁证**：装 0.2.1 后宿主 `requests` 表新增若干 200 记录；全表 `error like '%分类%'` 仍只有两条历史记录（`8059` halo-cursor、`6942` halo-codex），均为修复前产生，安装后无新增。
+
