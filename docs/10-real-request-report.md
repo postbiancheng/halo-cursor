@@ -1,0 +1,90 @@
+# 真实请求报告（0.2.0）
+
+本报告记录整改后插件在**本机真实 Agent2API 宿主 + 真实 Cursor 账号**上的运行结果，不是模拟或桩数据。
+
+## 环境
+
+| 项 | 值 |
+| --- | --- |
+| 宿主 | Agent2API，`http://127.0.0.1:3065` |
+| 插件 | `agent2api-wasm-halo-cursor` 0.2.0（由 `dist/agent2api-wasm-halo-cursor-0.2.0.zip` 安装） |
+| 账号 | 1 个已启用的 `halo-cursor` 账号 |
+| 模型路由 | `cursor/auto` |
+| 日期 | 2026-12-02 |
+
+## 冒烟结果（`./scripts/smoke-local.sh`）
+
+```
+PROGRESS: 15.0s, 226 content deltas, 908 chars
+PROGRESS: 30.0s, 668 content deltas, 2733 chars
+PROGRESS: 45.1s, 923 content deltas, 3679 chars
+OK: plugin 0.2.0 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.59 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=2.80s, 1 content deltas
+OK: cursor/auto long chat: 41.5s one stream, 1069 content deltas, 4281 chars
+SMOKE PASS
+```
+
+### 逐项解读
+
+| 检查项 | 结果 | 说明 |
+| --- | --- | --- |
+| 插件安装态 | 0.2.0 / ready | 新包可被宿主正常加载，`wasm.json` 的 ABI、能力声明与收紧后的 origins 均被接受 |
+| 模型目录 | 50 个模型，`auto` 在列 | 登录态模型发现链路未被改动破坏 |
+| 目录刷新 | 成功 | `models.refresh` 正常 |
+| 账号 | 1 个启用账号 | 账号规范化未受影响 |
+| 用量 | available=34.6，2 个窗口，credits=True | 用量聚合仍可用；`sandUsageLookup` 默认关闭后报告结构未变 |
+| 短对话 | TTFT 2.80 s，1 个增量 | 首包路径正常，未触发 60 s 首包超时 |
+| 长对话 | 41.5 s 单条流，1069 增量，4281 字符 | **关键项**：超过 40 s 仍未断开，说明心跳与流空闲判定未误杀长流 |
+
+长流是本次整改最需要真实验证的一项：阶段二把心跳失败从「立即失败」改成「独立记账 + 阈值」，阶段三删掉了 30 秒静默收尾。如果这两个改动有误，41.5 秒的长流会最先暴露（要么心跳计数误判流死，要么被静默兜底提前收尾）。实测单条流跑满 41.5 秒、1069 个增量、无断流无提前结束，两项改动在真实环境成立。
+
+## 未覆盖的部分
+
+以下路径在本次冒烟中**未被触发**，只能依赖单元测试与 WASM 集成测试的桩覆盖，如实记录：
+
+| 路径 | 为何未覆盖 | 现有保障 |
+| --- | --- | --- |
+| 断流续接（Continue 分支） | 长流 41.5 s 未断，未进入续接 | 集成测试 `repeated EOFs stop at the default continuation limit of 2` 等 6 项 |
+| 首包超时 / 流空闲超时 | 上游正常返回 | 集成测试 2 项 + `stream.rs` 单测 3 项 |
+| 工具调用批次 | 冒烟请求未带工具 | 集成测试 4 项 + `stream.rs` 单测 5 项 |
+| 401 强制刷新 | 令牌有效 | `chat::tests::a_401_refreshes_at_most_once_and_only_before_the_first_byte` |
+| Max Mode 自动重试 | 未触发该上游错误 | 集成测试 3 项（含 `autoMaxMode: true` 场景） |
+| Grok Bot 用量查询 | 默认关闭 | `usage::tests::a_failed_optional_source_is_reported_not_silently_empty` |
+| 取消（499） | 冒烟未取消 | 集成测试 `a cancelled upstream read never starts continuation` |
+| 并发多实例 | 单请求串行执行 | 宿主按 `concurrency: 8` 起多实例；单实例内并发不在契约内 |
+
+真实环境无法稳定复现上游异常（31 秒 close_notify 是概率性的，本次 41.5 秒未触发）。把「已真实验证」与「仅桩验证」分开记录，避免把降级或桩覆盖说成真实环境已验证。
+
+## 产物
+
+| 文件 | 大小 | SHA256 |
+| --- | --- | --- |
+| `dist/agent2api-wasm-halo-cursor-0.2.0.zip` | 216 KiB | `2195d22431caae3cf9a7a9044d2651e22cd140f4c8bc3880f020f5665e8f7d64` |
+| `dist/halo-cursor.wasm` | 532 KiB | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279` |
+
+## 复现方式
+
+```bash
+./scripts/pack.sh          # 构建并打包
+# 安装 dist/agent2api-wasm-halo-cursor-0.2.0.zip
+./scripts/smoke-local.sh   # 真实短对话 + 至少 40 秒长流
+```
+
+## 用量窗口数的 A/B 复核（2 与 3 的差异已查清）
+
+首次 A/B 冒烟时 0.1.13 报 `windows=2`、0.2.0 报 `windows=3`，怀疑是回归。复核结论：**不是回归，是上游数据瞬时波动**。
+
+证据链：
+
+1. `git diff 04e8fbb -- src/usage.rs` 显示 `parse()`、`push_percent_window()`、`on_demand_of()`、`sand_window()` 与 0.1.13 **逐字节相同**；阶段四只改了 `query()` 外层（加 `partial`/`failedSources`/`skippedSources` 三个字段）。
+2. 窗口只由 `parse()` 里四处 `push_percent_window` 产生：`Cursor Models`（恒有）、`Other Models`（恒有）、`On-demand`（仅 `OnDemand::Fixed` 且 `limit_dollars > 0` 时）、Grok Bot（仅 `sand_window` 返回 Some 时）。`sandUsageLookup` 默认关闭只会让窗口**更少**，不可能更多。
+3. 复测宿主 `/api/accounts/usage/snapshot`：halo-cursor 账号的 `usage.windows` 现为 2 项（`Cursor Models` 34.59%、`Other Models` 94.09%），`quotaSources` 同样 2 项，`raw.sandUsage: null`、`skippedSources: ["sandUsage"]`。
+4. 该账号 `raw.hardLimit.noUsageBasedAllowed = true`，按 `src/usage.rs:212-213` 判定为 `OnDemand::Disabled`，因此 **On-demand 窗口本就不该出现**。
+
+也就是说：2 是稳定值，3 是某次快照里 On-demand 分支短暂成立（上游 `hardLimit` 与 `spendLimitUsage` 之间存在最终一致性延迟）造成的瞬时结果。同一账号同一时段两次读取 `available` 几乎相同（34.594 vs 34.596）也印证是同一份上游数据的轻微变动，而非插件逻辑差异。
+
+**结论**：用量链路在 0.2.0 与 0.1.13 之间无语义变化，无需修复。本报告后续以复测值 `windows=2` 为准。

@@ -14,8 +14,8 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | 模型 | 登录后 `AiService/AvailableModels`；常规刷新间隔 10 分钟，保留最近一次成功目录最多 7 天 |
 | 对话 | `AgentService/RunSSE` + `BidiService/BidiAppend`，走 WASM 宿主 HTTP |
 | 用量 | 套餐窗口 + On-demand（`GetHardLimit`）+ 活动赠金 grants + Grok Bot Sand |
-| 设置 | clientVersion、teamId、默认推理强度、断流续写上限（maxStreamContinues，默认 32） |
-| 错误 | 区分鉴权、额度耗尽、瞬时限流、上游容量及中途断流 |
+| 设置 | clientVersion、teamId、默认推理强度、断流续写上限（maxStreamContinues，默认 2，上限 5）、自动重试 Max Mode（autoMaxMode，默认关闭）、Grok Bot 用量查询（sandUsageLookup，默认关闭） |
+| 错误 | 13 类统一错误码（`src/codes.rs`），区分鉴权、额度耗尽、瞬时限流、上游容量、协议违规与中途断流 |
 
 ## 转发行为
 
@@ -24,14 +24,23 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 这两条流式 RPC 的传输协议版本由运行环境决定，插件无权选择，也无法感知或干预连接建立与切断。实测在本机环境下，活跃流会在约 31 秒被对端以无 TLS `close_notify` 的方式异常中断（非空闲超时、非心跳饥饿）。该断开发生在插件可控范围之外，插件层无法消除，只能在其发生后续写兜底，因此下文「断流续写」是降低影响的手段，不是根因修复。
 
 - 对话优先读取账号缓存，模型发现由 `models.refresh` 执行。目录暂时不可用时仍可尝试最近一次成功的模型映射。
-- 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用根据 Cursor 声明的批次收尾，调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
+- 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用只认 Cursor 声明的批次计数收尾，绝不靠静默时间推断；调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
 - 支持 gzip Connect 帧和分片交付。请求正文限制为 4 MiB，图片等非文本内容返回请求错误。`tool_choice: none` 禁用本轮工具。`max_tokens`、`temperature`、`parallel_tool_calls`、指定工具及强制工具调用目前没有 Cursor 参数映射。
-- RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。插件每次重新获得执行机会时，最多每 5 秒尝试发送一次 BidiAppend 空心跳；RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。若一次宿主 `response.read()` 持续阻塞，插件代码无法并发发心跳，因此此调整是保活尝试，不保证覆盖所有断流场景。长流仍依赖宿主 stream-idle 与插件自身的首包（60 秒）/空闲（90 秒）检查。
-- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写）控制。这是将已输出文本放回上下文后的生成级续接，并非服务端断点恢复，模型可能重复或改写后续内容。客户端仍看到同一条流，各段已报告 token 用量合并返回。
+- RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。六类期限彼此独立：建连 15 秒、首包 60 秒（每次上游请求独立计时，续写后重新开始）、流空闲 90 秒、心跳间隔 5 秒、工具计数等待 30 秒、BidiAppend 60 秒。插件每次重新获得执行机会时，最多每 5 秒尝试发送一次 BidiAppend 空心跳，心跳失败独立记账、连续失败超过阈值才判流死，不再等同于业务失败；RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。若一次宿主 `response.read()` 持续阻塞，插件代码无法并发发心跳，因此此调整是保活尝试，不保证覆盖所有断流场景。
+- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 2，上限 5，0 表示不续写）控制。这是将已输出文本放回上下文后的生成级续接，并非服务端断点恢复，模型可能重复或改写后续内容。客户端仍看到同一条流，各段已报告 token 用量合并返回。
 - API Key 在到期前可自动兑换新令牌。浏览器登录到期后需要重新授权。
 
-## 构建
+## 文档
 
+| 文档 | 内容 |
+| --- | --- |
+| [docs/01-baseline-audit.md](docs/01-baseline-audit.md) | 基线审查：构建测试基线、模块职责、主链路、宿主能力限制 C-01–C-08 |
+| [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：24 个问题的证据行号、需求条款、修法与状态 |
+| [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
+| docs/03–08 | 各阶段实施记录（流式状态、续接工具、协议模型认证用量、资源诊断、工程结构） |
+
+## 构建
 本地、CI 和打包统一使用 rustup，Rust 版本、工具和 WASM target 由 `rust-toolchain.toml` 固定。macOS 同时装有 Homebrew Rust 时，将 `~/.cargo/bin` 放在 Homebrew 的 bin 之前。
 
 ```bash
@@ -62,7 +71,7 @@ rustup toolchain install --no-self-update
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.1.13.zip"
+zip_path = "dist/agent2api-wasm-halo-cursor-0.2.0.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -79,12 +88,13 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.1.13
-git push origin v0.1.13
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## 版本摘要
 
+- **0.2.0**：稳定性整改版，不加功能。流式状态拆为五类类型化状态（会话/单次尝试/续接/工具调用/用量），首包超时改为每次上游请求独立计时，心跳失败独立记账不再等同业务失败；六类期限彼此独立，结束原因收敛为 11 种枚举经单一决策函数判定，不再用补发 `[DONE]` 掩盖异常；续接上限默认 32→2、上限 5，续接前校验请求体大小并按增量回填上下文；工具批只认声明计数、参数解析失败不再回退 `{}`、工具 ID 确定性生成；proto 字段号集中管理，单实例内存上界经编译期断言；错误码收敛为 13 类 21 个常量；模型不再静默替换（未知模型原样转发并附 `notice`），Max Mode 与 Grok Bot 用量查询改为显式设置（默认关闭），JWT 过期判断降级为提示并以 401 为权威；用量查询区分「未查询」「查询失败」「额度耗尽」；新增请求级诊断环 `admin.action: diagnostics.recent`；新增 59 个单测与 44 个 WASM 集成测试。
 - **0.1.13**：断流续写上限改为可配置设置（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写），续写判定纳入宿主流空闲超时，断流错误附带 request_id、耗时、字节数与心跳诊断。
 - **0.1.12**：统一 Rust 1.100.0 和锁定构建，改用 `time` 解析用量与限流时间，CI 增加 WASM、安装包校验及标签触发的发布。
 - **0.1.11**：修复流式响应状态、工具批次收尾、BidiAppend 退避、EOF 续写及用量合并；修复登录轮询卡住、空模型目录覆盖缓存及上下文变体选择。

@@ -27,7 +27,7 @@
 - **修法**：统一收拢为 `Timeouts` 结构体，建连超时提为具名常量。
 
 ### P1-04 流结束原因未分类
-**状态**：`FIXED`（阶段二）。新增 `stream::StreamEnd` 十二个变体与唯一决策函数 `decide_end`；结束帧、EOF、读错误、首包超时、流空闲、工具批就绪全部走同一函数。
+**状态**：`FIXED`（阶段二）。新增 `stream::StreamEnd` 十一个变体与唯一决策函数 `decide_end`；结束帧、EOF、读错误、首包超时、流空闲、工具批就绪全部走同一函数。
 - **证据**：`src/chat.rs:907-923`（EOF 分支）、`src/chat.rs:939-955`（结束帧分支）、`src/chat.rs:889-906`（读错误分支）
 - **问题**：三类结束原因（正常结束帧 / EOF / 读错误）各自写一段判定逻辑，“是否可续接”这个决策分散在三处，且 EOF 分支与错误分支的续接条件不一致：错误分支要求 `out.started && !out.tools_started`，EOF 分支要求 `!partial_frame && !turn_ended && (wrote || reasoned) && !out.tools_started`，多了 `wrote || reasoned` 但没有要求 `out.started`。
 - **需求条款**：3.5「区分结束帧 / 完整帧 EOF / 不完整帧 EOF / TLS / HTTP / 空闲超时 / 工具批结束 / 用户取消」
