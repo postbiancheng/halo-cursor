@@ -716,7 +716,16 @@ pub fn forward(body: Value) -> Result<()> {
 fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
     let timeouts = timeouts();
     if http::json_exceeds(&body, timeouts.max_request_bytes)? {
-        return Err(Error::http(413, "Halo Cursor 请求正文超过 4 MiB"));
+        // Requirement 11/§8: a size refusal is a resource limit, not a malformed
+        // request, so it carries the canonical code and names the actual bound.
+        return Err(Error::http(
+            413,
+            format!(
+                "Halo Cursor 请求正文超过 {} MiB 上限",
+                timeouts.max_request_bytes / (1024 * 1024)
+            ),
+        )
+        .with_code(codes::PLUGIN_RESOURCE_LIMIT));
     }
     let tools = if body["tool_choice"] == "none" {
         Vec::new()
@@ -970,7 +979,20 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 } else {
                     error.message = format!("Cursor 流已输出后中断：{}", error.message);
                 }
-                error.code = Some(codes::PARTIAL_STREAM.into());
+                // A deliberate abort keeps its own code. Rewriting every failure
+                // after the first byte into PARTIAL_STREAM hid the cause from the
+                // caller: a reply stopped by the plugin resource bound or by an
+                // invalid tool argument looked exactly like an upstream cut, and a
+                // client could not tell "retry may help" from "retry will fail".
+                let deliberate = matches!(
+                    error.code.as_deref(),
+                    Some(codes::PLUGIN_RESOURCE_LIMIT)
+                        | Some(codes::INVALID_TOOL_ARGS)
+                        | Some(codes::TOOL_CALLS_UNAVAILABLE)
+                );
+                if !deliberate {
+                    error.code = Some(codes::PARTIAL_STREAM.into());
+                }
                 return Err(with_note(error, max_mode_note.as_deref()));
             }
             Err(error) => return Err(with_note(error, max_mode_note.as_deref())),
@@ -1370,9 +1392,18 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         attempt.received_bytes += chunk.len() as u64;
         diag.received_bytes = diag.received_bytes.saturating_add(chunk.len() as u64);
 
-        let frames = decoder
-            .push(&chunk)
-            .map_err(|error| Error::http(502, error).with_code(codes::CONNECT_PROTOCOL))?;
+        let frames = decoder.push(&chunk).map_err(|error| {
+            // §8: a frame that exceeds the buffer bound is a resource limit; any
+            // other decode failure is a protocol error. Lumping both under
+            // CONNECT_PROTOCOL hid the difference between "upstream is broken"
+            // and "upstream sent more than this instance may buffer".
+            let code = if error.contains("大小限制") {
+                codes::PLUGIN_RESOURCE_LIMIT
+            } else {
+                codes::CONNECT_PROTOCOL
+            };
+            Error::http(502, error).with_code(code)
+        })?;
         let mut frames = frames.into_iter().peekable();
         while let Some(frame) = frames.next() {
             if frame.end {

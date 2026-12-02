@@ -271,8 +271,74 @@ function hostRun(scenario) {
       const line = this.comments.filter((entry) => entry.startsWith(prefix)).at(-1)
       return line ? JSON.parse(line.slice(prefix.length)) : null
     },
+    // Requirement §8: the linear memory the module actually reserves, so a test
+    // can bound growth instead of trusting a compile-time assertion.
+    get memoryBytes() {
+      return instance.exports.memory.buffer.byteLength
+    },
   }
 }
+
+// Requirement §8: the resource bounds are enforced, carry the canonical code,
+// and do not let one request inflate the instance without limit. These are
+// measurements of the module own linear memory, not of host RSS.
+test("a request body beyond the limit is refused before any upstream call", () => {
+  const run = hostRun({
+    body: {model: "auto", messages: [{role: "user", content: "x".repeat(5 * 1024 * 1024)}]},
+    attempts: [],
+  })
+  assert.equal(run.output.error.code, "cursor_plugin_resource_limit")
+  assert.match(run.output.error.message, /4 MiB/)
+  assert.equal(run.attempts, 0)
+  assert.equal(run.calls.filter((call) => call === "http.open").length, 0)
+})
+
+test("a frame that declares more than the frame limit is a resource limit", () => {
+  const header = Buffer.alloc(5)
+  header[0] = 0
+  header.writeUInt32BE(2 * 1024 * 1024 + 1, 1)
+  const run = hostRun({attempts: [{chunks: [header]}]})
+  assert.equal(run.output.error.code, "cursor_plugin_resource_limit")
+  assert.match(run.output.error.message, /大小限制/)
+})
+
+test("a runaway upstream hits the reply buffer bound instead of growing forever", () => {
+  const chunk = "y".repeat(1024 * 1024)
+  const run = hostRun({
+    attempts: [{chunks: Array.from({length: 9}, (_, index) => content(chunk + index))}],
+  })
+  assert.equal(run.output.error.code, "cursor_plugin_resource_limit")
+  assert.match(run.output.error.message, /缓冲上限/)
+  assert.equal(run.done, false)
+})
+
+test("repeated large requests keep the module memory bounded", () => {
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "z".repeat(3 * 1024 * 1024)}],
+    },
+    attempts: [{chunks: [content("one"), end()]}],
+  })
+  const after = [run.memoryBytes]
+  for (let index = 0; index < 2; index += 1) {
+    // Each replay is a full request against the same instance, which is what a
+    // long-lived plugin instance actually sees.
+    run.invoke({
+      body: {
+        model: "auto",
+        messages: [{role: "user", content: "z".repeat(3 * 1024 * 1024)}],
+      },
+      attempts: [{chunks: [content("again"), end()]}],
+    })
+    after.push(run.memoryBytes)
+  }
+  // The declaration is 128 MiB; one 3 MiB request may not push the module past
+  // a third of it, and repeating the request must not keep growing.
+  assert.ok(after[0] > 0)
+  assert.ok(after[0] < 48 * 1024 * 1024, "first run grew to " + after[0])
+  assert.ok(after[2] <= after[0] * 2, "memory kept growing: " + after.join(","))
+})
 
 test("empty reads back off instead of spinning until the fuel window is exhausted", () => {
   const run = hostRun({attempts: [{chunks: [Buffer.alloc(0), Buffer.alloc(0), content("ok"), end()]}]})
