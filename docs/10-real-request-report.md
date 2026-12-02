@@ -263,3 +263,10 @@ SMOKE PASS
 
 - `./scripts/pack.sh` 连续两次产出一致：`8a2fee79…`（同提交、同平台），换上 clean 的 build-info 后为 `2e5340322e765f745f5c3c43780cd4fe4f0e76def8422a483b901a29ae2d036d`；zip 内 wasm 与 `target/wasm32-unknown-unknown/release/agent2api_halo_cursor.wasm` 同为 `c6aa4a29c223bc5d11e19f0ebdeca25f36df75a8f9f47dc240db4c4b260d6f51`。
 - 安装到本机宿主返回 200，落盘 `~/.agent2api/plugins/agent2api-wasm-halo-cursor/0.2.2/`。
+
+### 发布记录（v0.2.2）
+
+- 提交 `8958ac1`，tag `v0.2.2`；CI：Check `46884020582` success、release `46884038477` success。
+- Release https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.2 ：非 draft、非 prerelease，创建于 `2026-12-02T12:43:46Z`。
+- 资产：`agent2api-wasm-halo-cursor-0.2.2.zip` 225 762 B（sha256 `9cf6a8accfb788e92bd71bac3077ccc79f5a244df9058be668a6144d6d55b4e0`，`shasum -c` 通过、`unzip -tq` 无错）、`.zip.sha256` 103 B、`.zip.build-info` 144 B（`git_commit=8958ac10f5ac753c8214b1b4d87cdf09f35daa59`、`worktree=clean`、`wasm_sha256=aceb52e8911a18a1b1b940ad344e212988763bbfb14f3496b241db5dd04334d3`）。
+- 把**下载的 Release 包**装进本机宿主（HTTP 200）后冒烟：原生 20 s 目标在 24.7 s 被上游切断（`transport_cut`，插件 attempts=1、continues=0、宿主 attempts=1），续接段由 2 次续接修复到 `end_frame`（5 612 字符、attempts=3）。脚本因此以退出码 3 报告「原生单连接长流未验证」，其余检查全部通过——这与 `docs/11` 第五节记录的第三方 30 秒连接寿命一致，不是该产物的缺陷。
