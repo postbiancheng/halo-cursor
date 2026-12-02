@@ -1014,10 +1014,22 @@ fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error 
     } else {
         ""
     };
+    // The upstream closes each connection after roughly 30 s, so a long reply
+    // needs more continuations than the historical default. When the budget is
+    // what stopped the reply, say which setting raises it: a caller that only
+    // sees "已续写 2 次" cannot tell whether the plugin gave up too early.
+    let advice = if !recovery.budget_exhausted && recovery.continues >= timeouts.max_continues {
+        format!(
+            "；上游每条约 30 秒结束一次连接，长回复需要更多续接，可在插件设置中把 maxStreamContinues 调到上限 {} 后重试",
+            config::MAX_STREAM_CONTINUES_LIMIT
+        )
+    } else {
+        String::new()
+    };
     Error::http(
         502,
         format!(
-            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}{budget}",
+            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}{budget}{advice}",
             recovery.continues, timeouts.max_continues
         ),
     )
