@@ -85,6 +85,29 @@ pub enum StreamEnd {
     Cancelled,
 }
 
+impl StreamEnd {
+    /// A stable label for diagnostics.
+    ///
+    /// Requirement 9 asks a test to assert *which* end happened, not merely that
+    /// no error was raised, so every variant needs a name that can be written
+    /// into a record and compared by a script.
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamEnd::EndFrame => "end_frame",
+            StreamEnd::TurnEndedNoFrame => "turn_ended_no_frame",
+            StreamEnd::EofCompleteFrames => "eof_complete_frames",
+            StreamEnd::EofPartialFrame => "eof_partial_frame",
+            StreamEnd::TransportCut => "transport_cut",
+            StreamEnd::TransportError => "transport_error",
+            StreamEnd::HostIdleTimeout => "host_idle_timeout",
+            StreamEnd::FirstOutputTimeout => "first_output_timeout",
+            StreamEnd::StreamIdle => "stream_idle",
+            StreamEnd::ToolBatchReady => "tool_batch_ready",
+            StreamEnd::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// What the forwarder should do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndDecision {

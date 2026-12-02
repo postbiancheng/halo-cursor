@@ -141,7 +141,14 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
         "admin.action" => admin(&params),
-        "usage.query" => usage::query(),
+        // Requirement 9: the ring is published through the one pack method whose
+        // result the host forwards unchanged to an HTTP route
+        // (`/api/accounts/usage/snapshot`), so a real-request test can read it
+        // without inventing a host interface that does not exist (C-02).
+        "usage.query" => usage::query().map(|mut report| {
+            report["diagnostics"] = diagnostics::snapshot();
+            report
+        }),
         "conversation" => {
             let body =
                 sdk::take_body(&mut params).ok_or_else(|| Error::http(400, "请求缺少正文"))?;

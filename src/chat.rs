@@ -522,6 +522,13 @@ struct StreamOut<'a> {
     /// per-attempt one, and it must never gate a deadline.
     head_sent: bool,
     created: i64,
+    /// When this generation started, in host clock milliseconds. Timings are
+    /// recorded against it so a diagnostic answers "how long until the head"
+    /// and "how long did output keep flowing" (requirement 9).
+    started_at: i64,
+    head_ms: Option<i64>,
+    first_text_ms: Option<i64>,
+    last_text_ms: Option<i64>,
     conversation: ConversationState,
     usage: UsageState,
     /// A one-off note attached to the first frame (for example "this model is
@@ -532,16 +539,28 @@ struct StreamOut<'a> {
 
 impl StreamOut<'_> {
     fn delta(&mut self, delta: Value) -> Result<()> {
+        // Read the clock once, before anything reaches the wire: the timestamps
+        // describe when the delta arrived, and keeping the clock call ahead of
+        // the head preserves the "head, then content" order on the stream.
+        let now = sdk::now().saturating_sub(self.started_at);
         if !self.head_sent {
             sdk::stream_head(200)?;
             self.head_sent = true;
+            self.head_ms = Some(now);
             self.emit(json!({"role":"assistant"}), Value::Null, None)?;
         }
+        let mut visible = false;
         if let Some(text) = delta["content"].as_str() {
             self.conversation.text.push_str(text);
+            visible |= !text.is_empty();
         }
         if let Some(text) = delta["reasoning_content"].as_str() {
             self.conversation.reasoning.push_str(text);
+            visible |= !text.is_empty();
+        }
+        if visible {
+            self.first_text_ms.get_or_insert(now);
+            self.last_text_ms = Some(now);
         }
         if delta.get("tool_calls").is_some() {
             self.conversation.tools_started = true;
@@ -689,6 +708,10 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         id: format!("chatcmpl-{}", client::uuid_v4()?),
         head_sent: false,
         created: sdk::now() / 1000,
+        started_at: sdk::now(),
+        head_ms: None,
+        first_text_ms: None,
+        last_text_ms: None,
         conversation: ConversationState::default(),
         usage: UsageState::default(),
         notice: model_note,
@@ -732,6 +755,9 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             },
         );
         diag.head_sent = out.head_sent;
+        diag.head_ms = out.head_ms;
+        diag.first_text_ms = out.first_text_ms;
+        diag.last_text_ms = out.last_text_ms;
         match result {
             // Requirement 8: Max Mode is never switched on behind the user's
             // back without leaving a trace. The retry is still automatic because
@@ -750,6 +776,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                     return Err(error);
                 }
                 max_mode = true;
+                diag.max_mode_switches += 1;
                 max_mode_note = Some(
                     "本次生成已按设置自动切换为 Max Mode 重试一次（计费档位提高）".to_string(),
                 );
@@ -761,6 +788,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             // real auth failure, not a clock skew).
             Err(mut error) if may_refresh_on_401(&error, out.head_sent, refreshed, &recovery) => {
                 refreshed = true;
+                diag.token_refreshes += 1;
                 match auth::credentials(true) {
                     Ok(fresh) => {
                         match fresh["accessToken"]
@@ -912,6 +940,24 @@ fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error 
     .with_code(codes::PARTIAL_STREAM)
 }
 
+/// `decide_end` plus the label of the end that produced the verdict.
+///
+/// Requirement 9 asks a test to assert *how* a stream ended, so every decision
+/// point records the typed end before it decides. Keeping this next to
+/// `decide_end` is what stops a new call site from silently omitting the label.
+fn decide_tracked(
+    diag: &mut diagnostics::Record,
+    end: StreamEnd,
+    conversation: &ConversationState,
+    attempt: &AttemptState,
+    batch: &ToolCallState,
+    recovery: &RecoveryState,
+    timeouts: &Timeouts,
+) -> EndDecision {
+    diag.end_reason = end.label().to_string();
+    decide_end(end, conversation, attempt, batch, recovery, timeouts)
+}
+
 /// Turns a `decide_end` verdict into the attempt outcome, keeping "continue
 /// this generation" distinct from "fail the generation". Collapsing the two is
 /// how a recoverable cut silently turns into a 502.
@@ -1042,6 +1088,10 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             .unwrap_or("identity"),
     );
     let mut attempt = AttemptState::new(sdk::now());
+    // Counters live in the record across attempts, so each attempt adds to the
+    // total already there instead of overwriting it.
+    let beats_before = diag.heartbeats;
+    let heartbeat_failures_before = diag.heartbeat_failures;
     let mut batch = ToolCallState::default();
     let mut usage: Option<UsageState> = None;
     let mut empty_read_delay = client::EMPTY_READ_INITIAL_MS;
@@ -1057,7 +1107,8 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         // early with half a reply missing.
         let batch_ready = !decoder.has_partial_frame() && batch.settled();
         if batch_ready {
-            let decision = decide_end(
+            let decision = decide_tracked(
+                diag,
                 StreamEnd::ToolBatchReady,
                 &out.conversation,
                 &attempt,
@@ -1077,7 +1128,8 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         // Requirement 3.2: the first-output deadline is per attempt, so a
         // continuation gets its own full window.
         if attempt.first_output_expired(now, timeouts) {
-            let decision = decide_end(
+            let decision = decide_tracked(
+                diag,
                 StreamEnd::FirstOutputTimeout,
                 &out.conversation,
                 &attempt,
@@ -1088,7 +1140,8 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             return Ok(outcome(decision, usage.take(), None));
         }
         if idle >= timeouts.stream_idle_ms {
-            let decision = decide_end(
+            let decision = decide_tracked(
+                diag,
                 StreamEnd::StreamIdle,
                 &out.conversation,
                 &attempt,
@@ -1115,11 +1168,13 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                     attempt.last_beat = sdk::now();
                     attempt.heartbeats += 1;
                     attempt.heartbeat_failures = 0;
-                    diag.heartbeats = attempt.heartbeats;
+                    diag.heartbeats = beats_before + attempt.heartbeats;
                 }
                 Err(error) => {
                     attempt.heartbeat_failures += 1;
                     attempt.last_beat = sdk::now();
+                    diag.heartbeat_failures =
+                        heartbeat_failures_before + attempt.heartbeat_failures;
                     if attempt.heartbeat_failures > timeouts.heartbeat_retries {
                         return Ok(AttemptEnd::Ended(
                             EndDecision::Fail(codes::STREAM_ERROR),
@@ -1172,8 +1227,15 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                 } else {
                     StreamEnd::TransportError
                 };
-                let decision =
-                    decide_end(end, &out.conversation, &attempt, &batch, recovery, timeouts);
+                let decision = decide_tracked(
+                    diag,
+                    end,
+                    &out.conversation,
+                    &attempt,
+                    &batch,
+                    recovery,
+                    timeouts,
+                );
                 return Ok(outcome(decision, usage.take(), Some(error.message)));
             }
         };
@@ -1187,7 +1249,15 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             } else {
                 StreamEnd::EofCompleteFrames
             };
-            let decision = decide_end(end, &out.conversation, &attempt, &batch, recovery, timeouts);
+            let decision = decide_tracked(
+                diag,
+                end,
+                &out.conversation,
+                &attempt,
+                &batch,
+                recovery,
+                timeouts,
+            );
             return Ok(outcome(decision, usage.take(), Some(diagnostic)));
         };
         if chunk.is_empty() {
@@ -1199,7 +1269,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         }
         empty_read_delay = client::EMPTY_READ_INITIAL_MS;
         attempt.received_bytes += chunk.len() as u64;
-        diag.received_bytes = attempt.received_bytes;
+        diag.received_bytes = diag.received_bytes.saturating_add(chunk.len() as u64);
 
         let frames = decoder
             .push(&chunk)
@@ -1211,7 +1281,8 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                     return Err(Error::http(502, "Cursor Connect 结束帧后仍有数据"));
                 }
                 errors::connect_end(&frame.data)?;
-                let decision = decide_end(
+                let decision = decide_tracked(
+                    diag,
                     StreamEnd::EndFrame,
                     &out.conversation,
                     &attempt,
@@ -1307,6 +1378,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                             if !batch.emitted.contains(&id) {
                                 let index = batch.emitted.len();
                                 batch.emitted.insert(id);
+                                diag.tool_calls = batch.emitted.len() as u32;
                                 out.delta(json!({"tool_calls":[{
                                     "index": index,
                                     "id": call["id"],

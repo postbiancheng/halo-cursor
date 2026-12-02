@@ -6,8 +6,17 @@
 //! in host session storage, which is the only durable channel the SDK actually
 //! provides. Records never contain credentials, prompts or tool arguments: only
 //! identifiers, counters, timings and outcome codes.
+//!
+//! Requirement 9 of the 0.2.x plan asks for the script to read these records
+//! back. The host has no route that invokes a pack method on demand, so the ring
+//! is published through `usage.query`, whose JSON the host forwards unchanged to
+//! `/api/accounts/usage/snapshot`. That keeps the record inside the plugin (no
+//! new host interface is invented) while making it observable from a real
+//! request test.
 
-use agent2api_wasm_sdk::{self as sdk, json, Value};
+use super::sdk;
+use super::Value;
+use agent2api_wasm_sdk::json;
 
 /// One record per request. Kept deliberately small so the ring cannot become a
 /// memory problem under the 128 MiB / 8 instance budget.
@@ -20,13 +29,32 @@ const RING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub struct Record {
     pub request_id: String,
     pub model: String,
+    /// Upstream RunSSE requests opened for this one client request. A value of
+    /// one means the reply came from a single upstream connection.
     pub attempts: u32,
+    /// Generation-level continuations opened on top of the first attempt.
     pub continues: u32,
     pub received_bytes: u64,
     pub heartbeats: u32,
+    pub heartbeat_failures: u32,
+    /// Tool calls actually delivered to the caller, so a refused batch is not
+    /// counted as a tool turn.
+    pub tool_calls: u32,
+    pub token_refreshes: u32,
+    pub max_mode_switches: u32,
+    /// Time until the SSE head went out; `None` when the request never streamed.
+    pub head_ms: Option<i64>,
+    /// Time until the first visible text or reasoning delta.
+    pub first_text_ms: Option<i64>,
+    /// Time of the last visible text or reasoning delta.
+    pub last_text_ms: Option<i64>,
     pub elapsed_ms: i64,
     pub outcome: String,
     pub code: String,
+    /// The typed stream end that decided this request, or empty when the request
+    /// never opened an attempt. Kept as the `StreamEnd` label so a test can
+    /// assert "ended on an end frame" instead of "no error".
+    pub end_reason: String,
     /// Whether any byte reached the caller. This is what separates a rejected
     /// request from one that broke mid-reply, so it is recorded rather than
     /// inferred from the attempt count.
@@ -34,6 +62,19 @@ pub struct Record {
 }
 
 impl Record {
+    /// Whether the caller was left with an incomplete reply.
+    pub fn partial(&self) -> bool {
+        self.outcome == OUTCOME_PARTIAL
+    }
+
+    /// How long visible output kept arriving after the first delta.
+    pub fn output_ms(&self) -> i64 {
+        match (self.first_text_ms, self.last_text_ms) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        }
+    }
+
     pub fn as_json(&self) -> Value {
         json!({
             "requestId": self.request_id,
@@ -42,10 +83,20 @@ impl Record {
             "continues": self.continues,
             "receivedBytes": self.received_bytes,
             "heartbeats": self.heartbeats,
+            "heartbeatFailures": self.heartbeat_failures,
+            "toolCalls": self.tool_calls,
+            "tokenRefreshes": self.token_refreshes,
+            "maxModeSwitches": self.max_mode_switches,
+            "headMs": self.head_ms,
+            "firstTextMs": self.first_text_ms,
+            "lastTextMs": self.last_text_ms,
+            "outputMs": self.output_ms(),
             "elapsedMs": self.elapsed_ms,
             "outcome": self.outcome,
             "code": self.code,
+            "endReason": self.end_reason,
             "headSent": self.head_sent,
+            "partial": self.partial(),
         })
     }
 
@@ -57,9 +108,17 @@ impl Record {
             continues: value["continues"].as_u64().unwrap_or(0) as u32,
             received_bytes: value["receivedBytes"].as_u64().unwrap_or(0),
             heartbeats: value["heartbeats"].as_u64().unwrap_or(0) as u32,
+            heartbeat_failures: value["heartbeatFailures"].as_u64().unwrap_or(0) as u32,
+            tool_calls: value["toolCalls"].as_u64().unwrap_or(0) as u32,
+            token_refreshes: value["tokenRefreshes"].as_u64().unwrap_or(0) as u32,
+            max_mode_switches: value["maxModeSwitches"].as_u64().unwrap_or(0) as u32,
+            head_ms: value["headMs"].as_i64(),
+            first_text_ms: value["firstTextMs"].as_i64(),
+            last_text_ms: value["lastTextMs"].as_i64(),
             elapsed_ms: value["elapsedMs"].as_i64().unwrap_or(0),
             outcome: value["outcome"].as_str()?.to_string(),
             code: value["code"].as_str().unwrap_or("").to_string(),
+            end_reason: value["endReason"].as_str().unwrap_or("").to_string(),
             head_sent: value["headSent"].as_bool().unwrap_or(false),
         })
     }
@@ -86,6 +145,27 @@ pub fn record(record: Record) {
 /// Reads the ring back, newest last.
 pub fn recent() -> Vec<Record> {
     load()
+}
+
+/// The ring published for an HTTP-visible reader.
+///
+/// The aggregate counts are derived from the records themselves rather than
+/// from a separate counter: the host session store offers no atomic
+/// read-modify-write (capability limit C-06), so a shared counter would silently
+/// lose increments under concurrency while a derivation from the ring cannot
+/// disagree with the records a reader is looking at.
+pub fn snapshot() -> Value {
+    let records = recent();
+    let upstream_requests: u64 = records.iter().map(|row| row.attempts as u64).sum();
+    let continuations: u64 = records.iter().map(|row| row.continues as u64).sum();
+    json!({
+        "generatedAt": sdk::now(),
+        "clientRequests": records.len(),
+        "upstreamRequests": upstream_requests,
+        "continues": continuations,
+        "capacity": RING_CAPACITY,
+        "records": records.iter().map(Record::as_json).collect::<Vec<_>>(),
+    })
 }
 
 /// The outcome label for a request that produced a normal completion.
@@ -131,9 +211,17 @@ mod tests {
             continues: 1,
             received_bytes: 4096,
             heartbeats: 3,
-            elapsed_ms: 1200,
+            heartbeat_failures: 1,
+            tool_calls: 2,
+            token_refreshes: 1,
+            max_mode_switches: 1,
+            head_ms: Some(120),
+            first_text_ms: Some(900),
+            last_text_ms: Some(4100),
+            elapsed_ms: 4200,
             outcome: OUTCOME_FINISHED.into(),
             code: CODE_OK.into(),
+            end_reason: "end_frame".into(),
             head_sent: true,
         };
         assert_eq!(Record::from_json(&record.as_json()), Some(record));
@@ -151,5 +239,45 @@ mod tests {
         assert_eq!(outcome_for(false), OUTCOME_REJECTED);
         assert_ne!(OUTCOME_FINISHED, OUTCOME_PARTIAL);
         assert!(!codes::ALL.is_empty());
+    }
+
+    #[test]
+    fn a_record_written_before_the_extra_counters_still_loads() {
+        // The ring outlives a version upgrade, so a record from an older build
+        // must read back with defaults instead of being dropped.
+        let value = json!({
+            "requestId": "chatcmpl-old",
+            "model": "auto",
+            "attempts": 1,
+            "outcome": OUTCOME_FINISHED,
+            "code": "",
+            "headSent": true,
+        });
+        let record = Record::from_json(&value).expect("old record");
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.end_reason, "");
+        assert!(!record.partial());
+        assert_eq!(record.output_ms(), 0);
+    }
+
+    #[test]
+    fn output_span_is_measured_from_the_first_to_the_last_visible_delta() {
+        let mut record = Record::default();
+        assert_eq!(record.output_ms(), 0);
+        record.first_text_ms = Some(2_000);
+        record.last_text_ms = Some(46_500);
+        assert_eq!(record.output_ms(), 44_500);
+    }
+
+    #[test]
+    fn the_snapshot_counts_client_and_upstream_requests_separately() {
+        let snapshot = snapshot();
+        // No session store in unit tests, so the ring is empty here; what is
+        // asserted is the shape a reader depends on.
+        assert_eq!(snapshot["clientRequests"], 0);
+        assert_eq!(snapshot["upstreamRequests"], 0);
+        assert_eq!(snapshot["continues"], 0);
+        assert_eq!(snapshot["capacity"], RING_CAPACITY);
+        assert!(snapshot["records"].as_array().is_some());
     }
 }

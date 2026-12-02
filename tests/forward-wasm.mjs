@@ -816,6 +816,64 @@ test("a second request keeps its own diagnostics record and model", () => {
   assert.equal(records[1].model, "gpt-5")
   assert.ok(records.every((record) => record.outcome === "finished"))
 })
+test("a continued reply records the continuation and the typed end that closed it", () => {
+  // Requirement 6/9: a generation-level continuation must be counted and the
+  // end reason recorded, so a report can say "one continuation, closed on an
+  // end frame" instead of only "no error".
+  const run = hostRun({attempts: [
+    {chunks: [content("a")], readError: {message: "connection interrupted", status: 502}},
+    {chunks: [content("b"), end()]},
+  ]})
+  assert.equal(run.done, true)
+  const record = run.session.get("diagnostics.recent").records.at(-1)
+  assert.equal(record.attempts, 2)
+  assert.equal(record.continues, 1)
+  assert.equal(record.endReason, "end_frame")
+  assert.equal(record.partial, false)
+  assert.equal(typeof record.headMs, "number")
+  assert.equal(typeof record.firstTextMs, "number")
+  assert.equal(typeof record.outputMs, "number")
+  assert.deepEqual(
+    run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    ["a", "b"],
+  )
+})
+
+test("usage.query publishes the diagnostics ring for a real-request reader", () => {
+  // Requirement 9: the host has no route that invokes a pack method (C-02), so
+  // the ring travels with the usage report, whose JSON the host forwards
+  // unchanged to GET /api/accounts/usage/snapshot.
+  const run = hostRun({attempts: [{chunks: [content("hi"), end()]}]})
+  assert.equal(run.done, true)
+  const usage = run.invoke({
+    method: "usage.query",
+    params: {},
+    httpResponses: {
+      "/aiserver.v1.DashboardService/GetCurrentPeriodUsage": {chunks: [
+        '{"billingCycleEnd":"1796200000000","planUsage":{"totalSpend":100,"includedSpend":100,',
+        '"bonusSpend":0,"limit":2000,"remaining":1900}}',
+      ]},
+      "/aiserver.v1.DashboardService/GetHardLimit": {chunks: ['{"noUsageBasedAllowed":true}']},
+      "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants": {chunks: ['{"activeGrants":[]}']},
+      "/aiserver.v1.DashboardService/GetPlanInfo": {chunks: ['{"planInfo":{"planName":"Pro"}}']},
+    },
+  })
+  assert.equal(usage.error, undefined)
+  const diagnostics = usage.result.diagnostics
+  assert.ok(diagnostics, "the usage report must carry the diagnostics snapshot")
+  assert.equal(diagnostics.clientRequests, 1)
+  assert.equal(diagnostics.upstreamRequests, 1)
+  assert.equal(diagnostics.continues, 0)
+  assert.equal(diagnostics.capacity, 20)
+  const record = diagnostics.records.at(-1)
+  assert.equal(record.endReason, "end_frame")
+  assert.equal(record.attempts, 1)
+  assert.equal(record.partial, false)
+  assert.doesNotMatch(JSON.stringify(diagnostics), /test-token/)
+  // Reading the ring is not a request, so it must not add a record of its own.
+  assert.equal(run.session.get("diagnostics.recent").records.length, 1)
+})
+
 test("classify returns the host envelope types, never a string code", () => {
   // Host contract: it deserialises the classification into a struct whose
   // upstream_code and reset_at are Option<i64>. Emitting the gRPC status *name*
