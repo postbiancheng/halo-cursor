@@ -134,3 +134,9 @@ git push origin v0.2.2
 - **0.1.2**：对话按 `legacySlug` / GetUsableModels 选稳定 variant；`cli-` 客户端版本；早发响应头与 Max Mode 重试；错误 details 解析；`auto` 冒烟脚本。
 - **0.1.1**：用量补齐 On-demand、活动赠金 grants、Grok Bot（`get-sand-usage-status`，aside）。
 - **0.1.0**：首版——Deep Control / API Key 登录、模型目录、用量、RunSSE 对话转发与错误分类。
+
+## 许可
+
+本项目以 **AGPL-3.0-only** 发布，完整文本见 [LICENSE](LICENSE)，与 `Cargo.toml` 的 `license = "AGPL-3.0-only"` 一致（此前仓库只声明了 SPDX 标识而没有许可正文，0.2.2 补齐）。
+
+插件依赖的 `agent2api-wasm-sdk` 与 Agent2API 宿主是第三方组件，不在本仓库内、也未做任何修改；它们各自的许可与使用条款以其发布方为准。
