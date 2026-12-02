@@ -18,9 +18,7 @@
   ],
   "origins": [
     "https://api2.cursor.sh",
-    "https://cursor.com",
-    "https://www.cursor.com",
-    "https://agentn.global.api5.cursor.sh"
+    "https://cursor.com"
   ],
   "memory_mib": 128,
   "concurrency": 8

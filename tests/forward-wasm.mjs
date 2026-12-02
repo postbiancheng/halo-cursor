@@ -60,7 +60,10 @@ function hostRun(scenario) {
   // Requirement 13: the plugin keeps a bounded diagnostics ring in host session
   // storage, which is the only durable channel the SDK exposes (no log method).
   const session = new Map()
-  const scenarioAttempts = (scenario.attempts ?? []).map((config) => ({...config, chunks: [...config.chunks]}))
+  // `active` is the scenario of the request currently running, so a second
+  // invocation on the same instance can supply its own attempts and settings.
+  let active = scenario
+  let scenarioAttempts = []
   let snapshot = scenario.snapshot ?? {revision: 0, schema: 1, compatible: true, value: null}
   const events = []
   const calls = []
@@ -76,7 +79,7 @@ function hostRun(scenario) {
     switch (method) {
       case "account.get":
         result = {secret: {accessToken: "test-token", expiresAt: 2_000_000_000_000, identity: "cursor:test"}}
-        if (scenario.accountError) error = scenario.accountError
+        if (active.accountError) error = active.accountError
         break
       case "clock.now":
         result = 1_700_000_000_000 + tick
@@ -111,15 +114,15 @@ function hostRun(scenario) {
       case "http.close":
         break
       case "settings.get":
-        if (scenario.settings && params.key in scenario.settings) result = scenario.settings[params.key]
-        else if (scenario.settingsErrors && params.key in scenario.settingsErrors) error = scenario.settingsErrors[params.key]
-        else error = scenario.settingsError
+        if (active.settings && params.key in active.settings) result = active.settings[params.key]
+        else if (active.settingsErrors && params.key in active.settingsErrors) error = active.settingsErrors[params.key]
+        else error = active.settingsError
         break
       case "random.bytes":
         result = base64(Buffer.alloc(params.length, ++random))
         break
       case "stream.chunk":
-        if (scenario.cancelOnChunk && events.length === 1) {
+        if (active.cancelOnChunk && events.length === 1) {
           error = {message: "test cancel", status: 499}
           break
         }
@@ -127,7 +130,7 @@ function hostRun(scenario) {
         break
       case "http.open": {
         const path = new URL(params.url).pathname
-        const configured = scenario.httpResponses?.[path]
+        const configured = active.httpResponses?.[path]
         if (configured) {
           streams.set(path, configured.chunks ?? [])
           result = {status: configured.status ?? 200, id: path, headers: {}}
@@ -178,7 +181,7 @@ function hostRun(scenario) {
       case "http.read": {
         const source = streams.get(params.id)
         assert.ok(source, "unknown response id")
-        tick += scenario.readStep ?? 0
+        tick += active.readStep ?? 0
         const config = scenarioAttempts[attempt]
         // readError is for the RunSSE download only; BidiAppend bodies are empty OK.
         if (String(params.id).startsWith("run-") && !source.length && config?.readError) {
@@ -195,6 +198,10 @@ function hostRun(scenario) {
     reply = Buffer.from(JSON.stringify(error ? {error} : {result}))
     return reply.length
   }
+  // The instance is created before the first request so the host helpers can
+  // address its memory; `invoke` then runs each request against the same
+  // instance, which is what lets a regression test prove that per-request state
+  // (counters, continuation budget, diagnostics) does not leak between calls.
   instance = new WebAssembly.Instance(wasm, {agent2api: {
     call,
     read(pointer) {
@@ -202,23 +209,50 @@ function hostRun(scenario) {
       return reply.length
     },
   }})
-  const body = scenario.body ?? {
-    model: "auto", messages: [{role: "user", content: "fixture"}],
-    tools: [{type: "function", function: {name: "lookup"}}],
+  function invoke(scenario) {
+    active = scenario
+    attempt = -1
+    // Transport activity belongs to one request; session and snapshot stay
+    // cumulative because they model host-side durable state.
+    events.length = 0
+    calls.length = 0
+    appended.length = 0
+    sleeps.length = 0
+    scenarioAttempts = (scenario.attempts ?? []).map((config) => ({...config, chunks: [...config.chunks]}))
+    const body = scenario.body ?? {
+      model: "auto", messages: [{role: "user", content: "fixture"}],
+      tools: [{type: "function", function: {name: "lookup"}}],
+    }
+    const data = Buffer.from(JSON.stringify({
+      method: scenario.method ?? "conversation",
+      params: scenario.params ?? {body},
+    }))
+    const pointer = instance.exports.a2a_alloc(data.length)
+    data.copy(memory(), pointer)
+    const packed = instance.exports.a2a_call(pointer, data.length)
+    const start = Number(packed & 0xffffffffn)
+    const output = JSON.parse(memory().subarray(start, start + Number(packed >> 32n)).toString())
+    return output
   }
-  const data = Buffer.from(JSON.stringify({
-    method: scenario.method ?? "conversation",
-    params: scenario.params ?? {body},
-  }))
-  const pointer = instance.exports.a2a_alloc(data.length)
-  data.copy(memory(), pointer)
-  const packed = instance.exports.a2a_call(pointer, data.length)
-  const start = Number(packed & 0xffffffffn)
-  const output = JSON.parse(memory().subarray(start, start + Number(packed >> 32n)).toString())
+  const output = invoke(scenario)
   return {
-    output, calls, sleeps, appended, snapshot, session, elapsed: tick, attempts: attempt + 1,
-    done: events.some((line) => line === "data: [DONE]\n\n"),
-    frames: events.filter((line) => !line.includes("[DONE]")).map((line) => JSON.parse(line.slice(6))),
+    invoke,
+    output, calls, sleeps, appended, snapshot, session,
+    // Getters, not snapshots: a test that runs a second request on the same
+    // instance must observe the second request's transport activity, not the
+    // first one's.
+    get elapsed() {
+      return tick
+    },
+    get attempts() {
+      return attempt + 1
+    },
+    get done() {
+      return events.some((line) => line === "data: [DONE]\n\n")
+    },
+    get frames() {
+      return events.filter((line) => !line.includes("[DONE]")).map((line) => JSON.parse(line.slice(6)))
+    },
   }
 }
 
@@ -717,4 +751,40 @@ test("the diagnostic ring is bounded and keeps the newest records", () => {
   })
   assert.equal(run.output.error, undefined)
   assert.ok(run.output.result.records.length <= 20)
+})
+test("two requests on one instance do not share counters or a continuation budget", () => {
+  // Requirement 15.4 (concurrency/regression): the WASM instance is reused
+  // across requests, so per-request state must be rebuilt each call. The first
+  // request exhausts its continuation budget and fails; the second must still
+  // be allowed its own two continuations and complete.
+  const run = hostRun({attempts: [
+    {chunks: [content("a")]}, {chunks: [content("b")]}, {chunks: [content("z")]},
+  ]})
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.equal(run.attempts, 3)
+  const second = run.invoke({attempts: [
+    {chunks: [content("c")]},
+    {chunks: [content("d")]},
+    {chunks: [content("e"), end()]},
+  ]})
+  assert.equal(second.result, null)
+  assert.equal(run.attempts, 3)
+  assert.equal(run.done, true)
+  assert.deepEqual(
+    run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    ["c", "d", "e"],
+  )
+})
+
+test("a second request keeps its own diagnostics record and model", () => {
+  const run = hostRun({body: {model: "auto", messages: [{role: "user", content: "one"}]},
+    attempts: [{chunks: [content("one"), end()]}]})
+  assert.equal(run.done, true)
+  run.invoke({body: {model: "gpt-5", messages: [{role: "user", content: "two"}]},
+    attempts: [{chunks: [content("two"), end()]}]})
+  const records = run.session.get("diagnostics.recent").records
+  assert.equal(records.length, 2)
+  assert.equal(records[0].model, "auto")
+  assert.equal(records[1].model, "gpt-5")
+  assert.ok(records.every((record) => record.outcome === "finished"))
 })

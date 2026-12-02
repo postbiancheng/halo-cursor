@@ -9,8 +9,6 @@ pub const API: &str = "https://api2.cursor.sh";
 pub const WEBSITE: &str = "https://cursor.com";
 pub const OAUTH_FALLBACK_TTL_MS: i64 = 60 * 24 * 3_600_000;
 const API_KEY_FALLBACK_TTL_MS: i64 = 30 * 24 * 3_600_000;
-#[allow(dead_code)]
-pub const AGENT_FALLBACK: &str = "https://agentn.global.api5.cursor.sh";
 
 pub fn random_bytes(len: usize) -> Result<Vec<u8>> {
     let raw = sdk::host("random.bytes", json!({ "length": len }))?;
@@ -231,29 +229,6 @@ pub fn sand_usage_status(token: &str) -> Option<Value> {
         return None;
     }
     response.json().ok()
-}
-
-#[allow(dead_code)]
-pub fn agent_url(token: &str) -> String {
-    match unary_timeout(
-        "aiserver.v1.ServerConfigService/GetServerConfig",
-        token,
-        json!({}),
-        10_000,
-    ) {
-        Ok(cfg) => {
-            for key in ["/agentUrlConfig/agentUrl", "/agentUrlConfig/agentnUrl"] {
-                if let Some(raw) = cfg.pointer(key).and_then(Value::as_str) {
-                    let trimmed = raw.trim_end_matches('/');
-                    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                        return trimmed.to_string();
-                    }
-                }
-            }
-            AGENT_FALLBACK.into()
-        }
-        Err(_) => AGENT_FALLBACK.into(),
-    }
 }
 
 pub fn exchange_api_key(api_key: &str) -> Result<(String, i64)> {

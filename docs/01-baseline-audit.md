@@ -94,6 +94,8 @@ lib.rs handle("conversation")
 | C-04 | 无服务端会话恢复接口 | RunSSE 每次都是新的 generation 请求 | 4.x（只能做“生成级续接”） |
 | C-05 | 无 JWT 验签能力 | 插件内无法验证签名，只能读 `exp` | 九（认证安全） |
 | C-06 | 无并发写同一流接口 | BidiAppend 是独立 HTTP 请求，可并发但与读共享 fuel 预算 | 3.3 |
+| C-07 | `session.*` 无需在 `requires` 声明 | 核对 `wasm/sdk/src/lib.rs:107-111` 与同级插件（halo-codex 0.2.9、trae 0.1.3）确认属 ABI 基础通道 | 十三（诊断环存储） |
+| C-08 | 登录 `allowed_hosts` 与 `origins` 语义不同 | `origins` 约束插件自身 HTTP 请求；`allowed_hosts` 交给宿主登录 UI 约束外部浏览器跳转，二者不可互相推导 | 九（域名最小权限） |
 
 **结论：需求 3.3 要求的“真正异步心跳”在本 SDK 上不可实现。** 当前实现是在读循环间隙发心跳，属于“串行插入式心跳”，必须在文档中如实标注为降级方案，不得声称已实现异步心跳。
 

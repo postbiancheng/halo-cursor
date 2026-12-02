@@ -196,14 +196,20 @@ Err(error) if !max_mode && !out.started
 - **需求条款**：十三
 - **修法**：受限于无日志通道，将诊断统一为“仅在错误路径输出结构化尾部”；文档明记此限制。
 
+### P2-24 死代码与过度授权的域名白名单（阶段六新增）
+**状态**：`FIXED`（阶段六）。删除 `src/client.rs` 中无调用点的 `agent_url` 与 `AGENT_FALLBACK`；`wasm.json` 的 origins 由 4 项收紧为 2 项（`api2.cursor.sh`、`cursor.com`），移除 `www.cursor.com` 与 `agentn.global.api5.cursor.sh`。测试：`node --test tests/forward-wasm.mjs` 44 项全绿，`cargo test` 59 项全绿。
+- **证据**：`src/client.rs:236-257`（`#[allow(dead_code)] pub fn agent_url`）、`src/client.rs:13`（`AGENT_FALLBACK`）、`wasm.json:19-24`
+- **问题**：`agent_url` 服务于 Cursor 原生双向流方案，本插件走 HTTP 兼容路径后已无调用点，仅靠 `#[allow(dead_code)]` 存活；其常量指向的 `agentn.global.api5.cursor.sh` 仍留在 origins 白名单里，等于给一个永不使用的域名保留了网络许可。`www.cursor.com` 同样无任何代码引用。
+- **需求条款**：九（域名最小权限）、十五（工程结构）
+- **修法**：删除死函数与常量；origins 只保留真正会被请求的两个域。`src/auth.rs:149` 的 `allowed_hosts` 保留 `authenticator.cursor.sh`——它约束的是宿主登录 UI 的外部浏览器跳转，不是插件自身请求，二者不可互推（见 `docs/01-baseline-audit.md` C-08）。
 ## 汇总
 
 | 严重度 | 数量 | 编号 |
 | --- | --- | --- |
 | P0 | 8 | 01, 02, 06, 07, 10, 11, 17, 22 |
 | P1 | 12 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21 |
-| P2 | 3 | 13, 15, 23 |
-| 合计 | 23 | |
+| P2 | 4 | 13, 15, 23, 24 |
+| 合计 | 24 | |
 
 ## 实施顺序
 
@@ -215,5 +221,5 @@ Err(error) if !max_mode && !out.started
 | 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13（均已完成） |
 | 四·协议模型认证用量 | P1-14 ✅, P1-16 ✅, P0-17 ✅, P1-18 ✅, P1-19 ✅, P1-20 ✅, P1-21 ✅（均已完成） |
 | 五·资源与日志 | P2-15 ✅, P2-23 ✅（降级实现） |
-| 六·工程结构与回归 | P0-22 ✅、集成测试全绿 |
+| 六·工程结构与回归 | P0-22 ✅、集成测试 44 项全绿、同实例回归 2 项、死代码与 origins 收紧 ✅ |
 | 七·文档与发布 | CHANGELOG / 安装包 / SHA256 |
