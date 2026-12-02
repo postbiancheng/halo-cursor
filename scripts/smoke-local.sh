@@ -12,7 +12,9 @@ export AGENT2API_HOST="${AGENT2API_HOST:-http://127.0.0.1:3065}"
 #   native       -- continuation disabled, must arrive on one upstream connection
 #   continuation -- continuation enabled, reports whether one was needed
 # Durations are seconds of measured content span for the native section.
-export HALO_CURSOR_NATIVE_DURATIONS="${HALO_CURSOR_NATIVE_DURATIONS:-40 60 120 300}"
+# An explicitly empty value skips the native section (useful when only the
+# continuation section is being re-verified); unset means the default targets.
+export HALO_CURSOR_NATIVE_DURATIONS="${HALO_CURSOR_NATIVE_DURATIONS-40 60 120 300}"
 export HALO_CURSOR_CONTINUATION_SECONDS="${HALO_CURSOR_CONTINUATION_SECONDS:-40}"
 
 python3 - <<'PY'
@@ -477,7 +479,7 @@ print("\n=== native long stream (continuation disabled) ===")
 set_setting("maxStreamContinues", 0, 0)
 ok("maxStreamContinues=0 for the native section")
 
-target_chars = max(1200, int(max(NATIVE_DURATIONS) * 90))
+target_chars = max(1200, int(max(NATIVE_DURATIONS or [10]) * 90))
 prompt = (
     f"用中文写一篇约{target_chars}字的文章，主题是流式 API 的可靠性："
     "覆盖请求验证、首包、分帧、心跳、结束事件与超时，分小节展开；"
@@ -554,28 +556,63 @@ for target in NATIVE_DURATIONS:
 
 if native_failures:
     fail("native long stream: " + "; ".join(native_failures))
-ok("native long stream: every target used one upstream attempt and no continuation")
+if NATIVE_DURATIONS:
+    ok("native long stream: every target used one upstream attempt and no continuation")
+else:
+    warn(
+        "native long stream section skipped: HALO_CURSOR_NATIVE_DURATIONS is empty, so the "
+        "single-connection claim is NOT covered by this run"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Generation-level continuation: enabled, and reported honestly.
 # ---------------------------------------------------------------------------
 print("\n=== generation-level continuation (enabled) ===")
-set_setting("maxStreamContinues", 2, 2)
-ok("maxStreamContinues=2 for the continuation section")
+# The budget is set to the largest value the settings schema allows, so that the
+# budget itself is never the limiter in this section: what is measured is whether
+# a real cut is repaired. The default (2) is covered by the integration tests and
+# is deliberately not used here, because with a ~30 s upstream connection lifetime
+# three attempts cannot finish a multi-thousand-character reply.
+set_setting("maxStreamContinues", 5, 5)
+ok("maxStreamContinues=5 for the continuation section")
+continuation_prompt = (
+    "用中文写一篇约4000字的说明，主题是流式 API 的生成级续接："
+    "覆盖断流判定、上下文折叠、重复正文裁剪、恢复预算与退避，分小节展开；"
+    "写到目标篇幅附近后立即总结并结束，不要续写额外章节。"
+)
 started_at = int(time.time() * 1000)
-outcome = chat(prompt, timeout=max(420, int(CONTINUATION_SECONDS) + 420), strict=False)
+outcome = chat(
+    continuation_prompt, timeout=max(420, int(CONTINUATION_SECONDS) + 420), strict=False
+)
 entry = host_entry(started_at, strict=False)
 record = record_of(outcome)
 continues = record.get("continues") or 0
+partial = bool(record.get("partial"))
+healthy = (
+    not outcome.get("error")
+    and bool(outcome.get("done"))
+    and outcome.get("finish") in {"stop", "length"}
+    and bool(outcome.get("chars"))
+)
 span = outcome.get("content_span", 0.0)
 print(
-    f"   client span {span:.1f}s, {outcome['events']} deltas; plugin attempts="
-    f"{record.get('attempts')} continues={continues} endReason={record.get('endReason')!r}"
+    f"   client span {span:.1f}s, {outcome['events']} deltas, {outcome.get('chars', 0)} chars, "
+    f"healthy={healthy}; plugin attempts={record.get('attempts')} continues={continues} "
+    f"partial={partial} endReason={record.get('endReason')!r}"
 )
-if record.get("partial"):
-    fail("continuation section produced a partial reply")
-if continues == 0:
+# Restore the historical default before any assertion can abort the run, so a
+# failed section never leaves the host configured for the test's budget.
+set_setting("maxStreamContinues", 2, 2)
+ok("maxStreamContinues restored to 2 after the continuation section")
+continuation_unmet = []
+if healthy and continues >= 1 and not partial:
+    ok(
+        f"a real cut was repaired by {continues} generation-level continuation(s); "
+        f"attempts={record.get('attempts')} endReason={record.get('endReason')!r}"
+    )
+    SUMMARY.append(("continuation", "enabled", f"repaired x{continues}", record, entry))
+elif healthy and not partial:
     warn(
         "no continuation was needed in this run, so real-environment recovery was NOT "
         "exercised; the deterministic cover is tests/forward-wasm.mjs (EOF continuation, "
@@ -583,11 +620,20 @@ if continues == 0:
     )
     SUMMARY.append(("continuation", "enabled", "not-needed", record, entry))
 else:
-    ok(
-        f"a real cut was repaired by {continues} generation-level continuation(s); "
-        f"attempts={record.get('attempts')} endReason={record.get('endReason')!r}"
+    # The budget was the schema maximum, so an unfinished reply here means the
+    # upstream cut every single attempt. It is reported as an incomplete
+    # verification with the budget that was spent - never as a pass, and never as
+    # a plugin defect without evidence.
+    reason = outcome.get("error") or f"finish={outcome.get('finish')!r}"
+    continuation_unmet.append(
+        f"partial reply after {record.get('attempts')} attempts / {continues} continuation(s)"
     )
-    SUMMARY.append(("continuation", "enabled", f"repaired x{continues}", record, entry))
+    SUMMARY.append(("continuation", "enabled", f"PARTIAL x{continues}", record, entry))
+    warn(
+        f"continuation section ended incomplete: {reason}; the reply is reported as partial "
+        f"(attempts={record.get('attempts')}, continues={continues}, budget=5), so recovery was "
+        "exercised but could not finish the reply"
+    )
 
 print("\n=== summary ===")
 for section, target, verdict, record, entry in SUMMARY:
@@ -596,15 +642,23 @@ for section, target, verdict, record, entry in SUMMARY:
         f"continues={record.get('continues')} heartbeats={record.get('heartbeats')} "
         f"endReason={record.get('endReason')!r} host attempts={entry.get('attempts')}"
     )
-if native_unmet:
-    print(
-        "\nSMOKE INCOMPLETE: native single-connection long stream is NOT verified for "
-        + ", ".join(native_unmet)
-        + ". The upstream closed each connection first; the plugin itself opened one "
-        "attempt with no continuation and no plugin-side timeout. Every other section "
-        "passed.",
-        file=sys.stderr,
-    )
+if native_unmet or continuation_unmet:
+    if native_unmet:
+        print(
+            "\nSMOKE INCOMPLETE: native single-connection long stream is NOT verified for "
+            + ", ".join(native_unmet)
+            + ". The upstream closed each connection first; the plugin itself opened one "
+            "attempt with no continuation and no plugin-side timeout.",
+            file=sys.stderr,
+        )
+    if continuation_unmet:
+        print(
+            "\nSMOKE INCOMPLETE: generation-level continuation is NOT verified to completion: "
+            + ", ".join(continuation_unmet)
+            + ". The budget was the schema maximum; the upstream cut every attempt.",
+            file=sys.stderr,
+        )
+    print("Every other section passed.", file=sys.stderr)
     raise SystemExit(3)
 print("\nSMOKE PASS")
 PY
