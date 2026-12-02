@@ -224,3 +224,24 @@ SMOKE PASS
 - **无法按需复现的部分**：那次 502 由真实上游错误触发（`row_id=8059`，`cursor/auto`，135 552 ms）。上游错误是概率性的，本地无法稳定制造；尝试用非法工具名等构造上游 400 时，上游直接忽略并正常返回 200，不进入错误分类路径。
 - **可观测的旁证**：装 0.2.1 后宿主 `requests` 表新增若干 200 记录；全表 `error like '%分类%'` 仍只有两条历史记录（`8059` halo-cursor、`6942` halo-codex），均为修复前产生，安装后无新增。
 
+### 发布记录（v0.2.1）
+
+- 提交 `28021ba`，tag `v0.2.1`；CI：Check `46862287650` success、release `46862294721` success。
+- Release https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.1 ：非 draft、非 prerelease。
+- 资产：`agent2api-wasm-halo-cursor-0.2.1.zip` 222 231 B（`shasum -c` 通过、`unzip -tq` 无错、6 个条目）、`.zip.sha256` 103 B、`.zip.build-info` 144 B（`git_commit=28021ba13b00c239f4b36d933b43ff4d1df6f12c`、`worktree=clean`、`wasm_sha256=9c538d06e3237c282db41d8790c819e103278c94628175de8605c13bd79e55d5`）。
+- 本机同一提交的构建 wasm 哈希为 `5b6b38c6…`，与 CI 的 `9c538d06…` 不同，原因同 0.2.0 记录的跨平台代码生成差异；zip 可复现性指**同平台同提交**两次打包一致。
+- 把**下载的 Release 包**装进本机宿主（HTTP 200，`pack.json` version 0.2.1）后冒烟：
+
+```
+PROGRESS: 45.1s, 864 content deltas, 3300 chars
+OK: plugin 0.2.1 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.48166666666667 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=2.88s, 1 content deltas
+OK: cursor/auto long chat: 46.6s one stream, 1225 content deltas, 4551 chars
+SMOKE PASS
+```
+
+
