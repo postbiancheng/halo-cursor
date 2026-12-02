@@ -53,13 +53,30 @@ pub fn sha256_b64url(input: &[u8]) -> String {
     base64url(&Sha256::digest(input))
 }
 
-pub fn jwt_exp_ms(token: &str) -> Option<i64> {
+/// Reads `exp` out of a JWT **without verifying the signature**.
+///
+/// Requirement 9.1: this is a hint, never evidence. A tampered token can claim
+/// any expiry it likes, so the value may only be used to schedule a proactive
+/// refresh — it must never be treated as proof that a credential is valid.
+/// The authoritative answer is always the upstream 401, which is why
+/// `chat::forward` force-refreshes once when the first attempt is rejected.
+///
+/// The result is also clamped to a sane horizon: a token claiming to expire in
+/// ten years would otherwise disable refresh entirely.
+pub fn jwt_exp_hint_ms(token: &str) -> Option<i64> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let claims: Value = serde_json::from_slice(&decoded).ok()?;
     let exp = claims["exp"].as_i64()?;
-    Some(exp.saturating_mul(1000))
+    let now = sdk::now();
+    let expires = exp.saturating_mul(1000);
+    Some(expires.min(now.saturating_add(MAX_TOKEN_HORIZON_MS)))
 }
+
+/// The longest horizon we will believe from an unverified `exp`: 24 hours.
+/// Real Cursor tokens are short-lived; anything beyond this is either a bug or
+/// a tampered claim, and in both cases refreshing early is the safe answer.
+const MAX_TOKEN_HORIZON_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub fn headers(token: Option<&str>) -> Result<Value> {
     let version = config::client_version()?;
@@ -271,7 +288,47 @@ pub fn exchange_api_key(api_key: &str) -> Result<(String, i64)> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::http(401, "Cursor 未返回 access token"))?
         .to_string();
-    let expires =
-        jwt_exp_ms(&access).unwrap_or_else(|| sdk::now().saturating_add(API_KEY_FALLBACK_TTL_MS));
+    let expires = jwt_exp_hint_ms(&access)
+        .unwrap_or_else(|| sdk::now().saturating_add(API_KEY_FALLBACK_TTL_MS));
     Ok((access, expires))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jwt(claims: Value) -> String {
+        let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = base64url(serde_json::to_string(&claims).unwrap().as_bytes());
+        format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn a_tampered_expiry_is_clamped_to_the_believable_horizon() {
+        // Requirement 9.1: the signature is never checked, so a token claiming
+        // to expire in 2033 must not disable refresh for the next decade.
+        let far_future = jwt(json!({"exp": 2_000_000_000_i64}));
+        let hint = jwt_exp_hint_ms(&far_future).unwrap();
+        assert_eq!(hint, sdk::now().saturating_add(MAX_TOKEN_HORIZON_MS));
+    }
+
+    #[test]
+    fn an_already_expired_claim_is_not_pushed_into_the_future() {
+        // Requirement 9.1: an expired claim must stay expired. Clamping only
+        // ever shortens the horizon, so a past `exp` is returned unchanged.
+        let exp = 3_600_i64;
+        let past = jwt(json!({"exp": exp}));
+        let hint = jwt_exp_hint_ms(&past).unwrap();
+        let horizon = sdk::now().saturating_add(MAX_TOKEN_HORIZON_MS);
+        assert_eq!(hint, exp.saturating_mul(1000).min(horizon));
+        assert!(hint < horizon);
+    }
+
+    #[test]
+    fn a_token_without_a_usable_payload_yields_no_hint() {
+        assert_eq!(jwt_exp_hint_ms("not-a-jwt"), None);
+        assert_eq!(jwt_exp_hint_ms("a.b.c"), None);
+        let no_exp = jwt(json!({"sub": "user"}));
+        assert_eq!(jwt_exp_hint_ms(&no_exp), None);
+    }
 }

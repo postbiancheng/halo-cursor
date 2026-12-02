@@ -1,14 +1,44 @@
 //! Cursor subscription usage: period pools, on-demand, grants, Grok Bot sand.
 
-use super::{auth, client, PROVIDER};
+use super::{auth, client, config, PROVIDER};
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+/// Which optional usage sources could not be read on this call.
+///
+/// Requirement 10.2: "the query failed" and "the quota is exhausted" are
+/// different facts. `GetCurrentPeriodUsage` is required, so its failure fails
+/// the whole call; the other four sources are best-effort, and a failure there
+/// must be visible instead of collapsing into an empty value that reads as
+/// "you have nothing left".
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Partial {
+    failed: Vec<&'static str>,
+}
+
+impl Partial {
+    fn note(&mut self, source: &'static str, ok: bool) {
+        if !ok {
+            self.failed.push(source);
+        }
+    }
+
+    pub fn is_partial(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    fn as_json(&self) -> Value {
+        json!(self.failed)
+    }
+}
 
 pub fn query() -> Result<Value> {
     let secret = auth::credentials(false)?;
     let access = secret["accessToken"]
         .as_str()
         .ok_or_else(|| Error::http(401, "请重新授权 Cursor"))?;
+    let mut partial = Partial::default();
+    let mut skipped: Vec<&'static str> = Vec::new();
 
     let data = client::unary(
         "aiserver.v1.DashboardService/GetCurrentPeriodUsage",
@@ -20,17 +50,32 @@ pub fn query() -> Result<Value> {
         access,
         json!({}),
     );
-    let grants = client::unary_optional(
+    partial.note("hardLimit", hard.is_some());
+    let grant_reply = client::unary_optional(
         "aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants",
         access,
         json!({}),
-    )
-    .and_then(|v| v.get("activeGrants").cloned())
-    .and_then(|v| v.as_array().cloned())
-    .unwrap_or_default();
-    let sand = client::sand_usage_status(access);
+    );
+    partial.note("activeGrants", grant_reply.is_some());
+    let grants = grant_reply
+        .and_then(|v| v.get("activeGrants").cloned())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    // Requirement 9.2: the sand allowance lives behind a website endpoint that
+    // needs the token in a cookie, so it is opt-in. When it is off the source is
+    // reported as "not queried", never as a failure and never as zero quota.
+    let sand = if config::sand_usage_lookup() {
+        let value = client::sand_usage_status(access);
+        partial.note("sandUsage", value.is_some());
+        value
+    } else {
+        skipped.push("sandUsage");
+        None
+    };
 
-    let plan = client::get_plan(access)
+    let plan_reply = client::get_plan(access);
+    partial.note("plan", plan_reply.is_some());
+    let plan = plan_reply
         .and_then(|p| {
             p.pointer("/planInfo/planName")
                 .and_then(Value::as_str)
@@ -46,7 +91,11 @@ pub fn query() -> Result<Value> {
         })
         .unwrap_or_default();
 
-    parse(&data, hard.as_ref(), &grants, sand.as_ref(), &plan)
+    let mut report = parse(&data, hard.as_ref(), &grants, sand.as_ref(), &plan)?;
+    report["partial"] = json!(partial.is_partial());
+    report["failedSources"] = partial.as_json();
+    report["skippedSources"] = json!(skipped);
+    Ok(report)
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -807,5 +856,23 @@ mod tests {
         assert_eq!(credit["remain"], json!(2.5));
         assert_eq!(credit["limit"], json!(10.0));
         assert_eq!(credit["unit"], "USD");
+    }
+
+    #[test]
+    fn a_failed_optional_source_is_reported_not_silently_empty() {
+        // Requirement 10.2: a broken usage endpoint must not read as "your
+        // quota is gone". The report says which sources were unreadable.
+        let mut partial = Partial::default();
+        assert!(!partial.is_partial());
+        partial.note("hardLimit", false);
+        partial.note("plan", true);
+        assert!(partial.is_partial());
+        assert_eq!(partial.as_json(), json!(["hardLimit"]));
+
+        let mut clean = Partial::default();
+        clean.note("hardLimit", true);
+        clean.note("sandUsage", true);
+        assert!(!clean.is_partial());
+        assert_eq!(clean.as_json(), json!([]));
     }
 }

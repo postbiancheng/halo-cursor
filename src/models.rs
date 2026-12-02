@@ -45,30 +45,60 @@ fn run_from_models(
     Some((run.to_string(), row["maxMode"] == true))
 }
 
+/// The outcome of resolving a picker id against the catalog.
+pub struct Resolved {
+    /// The Agent Run id sent upstream.
+    pub run: String,
+    /// Whether the catalog marks this model as Max Mode.
+    pub max_mode: bool,
+    /// True when the id was NOT found in any catalog and `run` is therefore
+    /// the caller-supplied name passed through unchanged.
+    pub unlisted: bool,
+}
+
 /// Resolve a picker model id to the Agent Run id (legacySlug) + Max Mode flag.
-pub fn resolve_run(model_raw: &str, account: &Value) -> (String, bool) {
+pub fn resolve(model_raw: &str, account: &Value) -> Resolved {
     let bare = model_raw.split('@').next().unwrap_or(model_raw);
     let mapped = if bare == "auto" { "default" } else { bare };
 
     // Prefer the account-scoped catalog we store on refresh — it keeps `runId`.
     // Host `catalog.cached` may strip unknown fields.
     if let Some(catalog) = cached_for(account) {
-        if let Some(hit) = catalog["models"]
+        if let Some((run, max_mode)) = catalog["models"]
             .as_array()
             .and_then(|models| run_from_models(models, model_raw, bare, mapped))
         {
-            return hit;
+            return Resolved {
+                run,
+                max_mode,
+                unlisted: false,
+            };
         }
     }
 
     if let Ok(cached) = sdk::catalog::cached() {
         if let Some(models) = cached["models"].as_array() {
-            if let Some(hit) = run_from_models(models, model_raw, bare, mapped) {
-                return hit;
+            if let Some((run, max_mode)) = run_from_models(models, model_raw, bare, mapped) {
+                return Resolved {
+                    run,
+                    max_mode,
+                    unlisted: false,
+                };
             }
         }
     }
-    (mapped.to_string(), false)
+    // `auto` and the built-in fallback rows are real names we ship ourselves;
+    // they are known even when the catalog has never been refreshed.
+    let built_in = bare == "auto" || FALLBACK.iter().any(|(id, _, _)| *id == bare);
+
+    // Requirement 8.1: the name is forwarded unchanged so an older catalog
+    // never breaks a model the upstream still accepts. The caller reports it
+    // as `unlisted` rather than pretending the substitution was intended.
+    Resolved {
+        run: mapped.to_string(),
+        max_mode: false,
+        unlisted: !built_in,
+    }
 }
 
 fn model(id: &str, name: &str, limit: i64, run_id: Option<&str>, max_mode: bool) -> Value {
@@ -662,10 +692,26 @@ mod tests {
 
     #[test]
     fn resolve_run_maps_auto_without_catalog() {
-        let (id, max) = resolve_run("auto", &Value::Null);
-        assert_eq!(id, "default");
-        assert!(!max);
-        let (id, _) = resolve_run("composer-2.5@200k", &Value::Null);
-        assert_eq!(id, "composer-2.5");
+        let auto = resolve("auto", &Value::Null);
+        assert_eq!(auto.run, "default");
+        assert!(!auto.max_mode);
+        let variant = resolve("composer-2.5@200k", &Value::Null);
+        assert_eq!(variant.run, "composer-2.5");
+    }
+
+    #[test]
+    fn an_unknown_model_is_forwarded_but_reported_as_unlisted() {
+        // Requirement 8.1: we keep forwarding (an older catalog must not break
+        // a model upstream still accepts) but we stop pretending the name was
+        // recognised, so the caller can see why the reply may differ.
+        let resolved = resolve("some-brand-new-model", &Value::Null);
+        assert_eq!(resolved.run, "some-brand-new-model");
+        assert!(resolved.unlisted);
+        assert!(!resolved.max_mode);
+
+        // `auto` is a real alias, not an unknown name.
+        let resolved = resolve("auto", &Value::Null);
+        assert_eq!(resolved.run, "default");
+        assert!(!resolved.unlisted);
     }
 }

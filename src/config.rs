@@ -14,6 +14,10 @@ pub const MAX_STREAM_CONTINUES_LIMIT: u32 = 5;
 /// Requirement 8 forbids switching the billing tier on silently, so this is an
 /// explicit, default-off setting.
 pub const DEFAULT_AUTO_MAX_MODE: bool = false;
+/// Whether the plugin may read the website-only Grok Bot allowance.
+/// Requirement 9.2: that endpoint needs the access token inside a cookie and
+/// lives on a different origin than the API, so it stays off unless asked for.
+pub const DEFAULT_SAND_USAGE_LOOKUP: bool = false;
 
 pub fn schema() -> Value {
     json!({
@@ -66,6 +70,13 @@ pub fn schema() -> Value {
                 "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写，默认 2，上限 5。"
             },
             {
+                "key": "sandUsageLookup",
+                "label": "查询 Grok Bot 试用额度",
+                "type": "boolean",
+                "default": DEFAULT_SAND_USAGE_LOOKUP,
+                "description": "Cursor 网页版的 Grok Bot 试用额度只能通过 cursor.com 的网页接口读取，该接口要求把访问令牌放进 Cookie。默认关闭，以遵守最小权限；开启后用量页会额外显示这一段，关闭时该项标记为“未查询”而不是“查询失败”。"
+            },
+            {
                 "key": "autoMaxMode",
                 "label": "自动重试 Max Mode",
                 "type": "boolean",
@@ -97,6 +108,15 @@ pub fn auto_max_mode() -> bool {
         .ok()
         .and_then(|value| value.as_bool())
         .unwrap_or(DEFAULT_AUTO_MAX_MODE)
+}
+
+/// Whether the website-only sand allowance may be queried. Absent or
+/// unparsable settings mean "no".
+pub fn sand_usage_lookup() -> bool {
+    sdk::settings::get("sandUsageLookup")
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(DEFAULT_SAND_USAGE_LOOKUP)
 }
 
 /// Header value Cursor expects: `cli-<yyyy.mm.dd-hash>` (Magpie/`cursor-agent`).

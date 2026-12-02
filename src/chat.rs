@@ -522,6 +522,10 @@ struct StreamOut<'a> {
     created: i64,
     conversation: ConversationState,
     usage: UsageState,
+    /// A one-off note attached to the first frame (for example "this model is
+    /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
+    /// observable without changing the shape of `choices`.
+    notice: Option<String>,
 }
 
 impl StreamOut<'_> {
@@ -559,7 +563,7 @@ impl StreamOut<'_> {
         sdk::stream_bytes(b"data: [DONE]\n\n")
     }
 
-    fn emit(&self, delta: Value, finish: Value, usage: Option<Value>) -> Result<()> {
+    fn emit(&mut self, delta: Value, finish: Value, usage: Option<Value>) -> Result<()> {
         let mut frame = json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -569,6 +573,9 @@ impl StreamOut<'_> {
         });
         if let Some(value) = usage {
             frame["usage"] = value;
+        }
+        if let Some(notice) = self.notice.take() {
+            frame["notice"] = json!(notice);
         }
         sdk::stream_event(&frame)
     }
@@ -636,7 +643,16 @@ pub fn forward(body: Value) -> Result<()> {
         .filter(|token| !token.is_empty())
         .ok_or_else(|| Error::http(401, "Cursor 未登录"))?;
 
-    let (model, catalog_max) = models::resolve_run(model_raw, &account);
+    let resolved = models::resolve(model_raw, &account);
+    let model = resolved.run.clone();
+    let catalog_max = resolved.max_mode;
+    // Requirement 8.1: a model the catalog does not know is still forwarded
+    // (an older catalog must not break a model upstream accepts), but the
+    // caller is told, so the reply is never silently attributed to a model
+    // the user did not pick.
+    let model_note: Option<String> = resolved.unlisted.then(|| {
+        format!("模型 {model_raw} 不在当前模型目录中，已按原样转发；若上游不识别该名称，可能返回错误或使用上游默认模型")
+    });
     let mut max_mode = body_max || catalog_max;
     // Requirement 8: raising the billing tier is a user decision. When the
     // setting is off, an upstream "Max Mode required" answer is surfaced as-is
@@ -651,11 +667,19 @@ pub fn forward(body: Value) -> Result<()> {
         created: sdk::now() / 1000,
         conversation: ConversationState::default(),
         usage: UsageState::default(),
+        notice: model_note,
     };
     let mut context = RunContext::new(messages, &tools);
     let mut recovery = RecoveryState::new(0);
+    // Requirement 9.1: at most one credential refresh per generation, and only
+    // while nothing has been streamed to the caller yet.
+    let mut refreshed = false;
 
     loop {
+        // Requirement 4.6: every pass through this loop opens one upstream
+        // attempt, so the budget has to be charged here. Leaving it at zero
+        // made `max_attempts` unenforceable.
+        recovery.attempts += 1;
         let request_id = client::uuid_v4()?;
         headers["x-request-id"] = json!(&request_id);
         let first = context.build_run(&last, &model, &conv, max_mode, &params)?;
@@ -695,6 +719,34 @@ pub fn forward(body: Value) -> Result<()> {
                 max_mode_note = Some(
                     "本次生成已按设置自动切换为 Max Mode 重试一次（计费档位提高）".to_string(),
                 );
+            }
+            // Requirement 9.1: an unverified `exp` is only a hint, so the
+            // upstream 401 is the authoritative signal. Refresh once and retry
+            // the same request, but never after bytes reached the caller (the
+            // reply would restart mid-stream) and never twice (a second 401 is a
+            // real auth failure, not a clock skew).
+            Err(mut error) if may_refresh_on_401(&error, out.head_sent, refreshed, &recovery) => {
+                refreshed = true;
+                match auth::credentials(true) {
+                    Ok(fresh) => {
+                        match fresh["accessToken"]
+                            .as_str()
+                            .filter(|token| !token.is_empty())
+                        {
+                            Some(token) => headers = cursor_stream_headers(token)?,
+                            None => {
+                                error.message =
+                                    format!("{}；凭据刷新后仍未返回 access token", error.message);
+                                return Err(with_note(error, max_mode_note.as_deref()));
+                            }
+                        }
+                    }
+                    Err(refresh) => {
+                        error.message =
+                            format!("{}；强制刷新凭据失败：{}", error.message, refresh.message);
+                        return Err(with_note(error, max_mode_note.as_deref()));
+                    }
+                }
             }
             Ok(AttemptEnd::Continue(usage, diagnostic)) => {
                 out.record_usage(usage);
@@ -771,6 +823,20 @@ pub fn forward(body: Value) -> Result<()> {
             Err(error) => return Err(with_note(error, max_mode_note.as_deref())),
         }
     }
+}
+
+/// Requirement 9.1: an unverified JWT `exp` cannot decide whether a credential
+/// is valid, so the upstream 401 is what triggers a refresh. The retry is still
+/// bounded: only before the first byte reached the caller (otherwise the reply
+/// would restart mid-stream), only once per generation, and never after a
+/// continuation (the transcript has already been folded back).
+fn may_refresh_on_401(
+    error: &Error,
+    head_sent: bool,
+    refreshed: bool,
+    recovery: &RecoveryState,
+) -> bool {
+    error.status == Some(401) && !head_sent && !refreshed && recovery.continues == 0
 }
 
 /// Appends a one-off diagnostic note (for example the Max Mode switch) to an
@@ -1449,6 +1515,22 @@ mod tests {
         assert!(t.connect_ms < t.first_output_ms);
         // Requirement 4.2: the default continuation budget is 2, not 32.
         assert_eq!(Timeouts::production().max_continues, 2);
+    }
+
+    #[test]
+    fn a_401_refreshes_at_most_once_and_only_before_the_first_byte() {
+        // Requirement 9.1: the unverified `exp` cannot authorise a refresh, the
+        // upstream 401 can - but only while the reply can still be replayed.
+        let unauthorized = Error::http(401, "Cursor RunSSE：token expired");
+        let recovery = RecoveryState::new(1024);
+        assert!(may_refresh_on_401(&unauthorized, false, false, &recovery));
+        assert!(!may_refresh_on_401(&unauthorized, true, false, &recovery));
+        assert!(!may_refresh_on_401(&unauthorized, false, true, &recovery));
+        let mut continued = RecoveryState::new(1024);
+        continued.continues = 1;
+        assert!(!may_refresh_on_401(&unauthorized, false, false, &continued));
+        let quota = Error::http(429, "Cursor RunSSE：rate limited");
+        assert!(!may_refresh_on_401(&quota, false, false, &recovery));
     }
 
     #[test]

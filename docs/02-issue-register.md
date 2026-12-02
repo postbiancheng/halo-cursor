@@ -127,6 +127,7 @@ if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
 ## 五、模型与 Max Mode（需求 8.x）
 
 ### P1-16 不存在的模型被静默替换
+**状态**：`FIXED`（阶段四）。`models::resolve()` 返回 `Resolved { run, max_mode, unlisted }`；目录与内置列表都不认识的模型仍按原名转发（不破坏上游仍接受的旧模型），但首帧带 `notice` 字段说明“不在当前目录中”。测试 `models::tests::an_unknown_model_is_forwarded_but_reported_as_unlisted`。
 - **证据**：`src/models.rs:49-72`（`resolve_run` 末尾 `(mapped.to_string(), false)`）
 - **问题**：用户传一个目录里没有的模型名，插件直接把原名当 `runId` 发给上游。上游会返回错误或静默降级到默认模型，用户看到的回复来自一个并非自己选择的模型，且没有任何提示。
 - **需求条款**：8.1「模型不得静默替换」
@@ -149,12 +150,14 @@ Err(error) if !max_mode && !out.started
 ## 六、认证与安全（需求 9.x）
 
 ### P1-18 JWT 未验签即用于判断过期
+**状态**：`FIXED`（阶段四）。`jwt_exp_ms` 更名 `jwt_exp_hint_ms` 并注释“hint, never evidence”；返回值被钳制到 24 小时上限 `MAX_TOKEN_HORIZON_MS`，防止篡改后的 `exp` 关闭刷新；`chat::forward` 新增 `may_refresh_on_401`，以首次请求的上游 401 为权威信号强制刷新一次再重试（仅在尚未向调用方输出字节、且未发生续写时）。测试 `client::tests::*`（3 个）与 `chat::tests::a_401_refreshes_at_most_once_and_only_before_the_first_byte`。
 - **证据**：`src/client.rs:56-62`（`jwt_exp_ms` 只 base64 解码读 `exp`）
 - **问题**：未验签的 `exp` 只能当作“提示”而不能当作“可信依据”。目前它被用于决定是否刷新 token，若 token 被篡改把 `exp` 改大，插件会持续用一个失效 token 发请求。
 - **需求条款**：9.1
 - **修法**：保留读取（无验签能力，见 C-05），但在文档与代码注释中明确其为启发式，且实际有效性一律以上游 401 为准。
 
 ### P1-19 用量查询把 access token 拼入 Cookie 发往 cursor.com
+**状态**：`FIXED`（阶段四，改为默认关闭的显式开关）。新增设置项 `sandUsageLookup`（默认 `false`，`config::DEFAULT_SAND_USAGE_LOOKUP`）；关闭时不发任何请求到 `cursor.com`，并在用量报告的 `skippedSources` 中标注 `sandUsage`，与 `failedSources`（查询失败）严格区分。开启后行为与 0.1.13 一致。残留权衡：开启时仍走 `cursor.com` 网页接口，因为 Cursor 未在 `api2.cursor.sh` 提供等价接口，此限制记入 `docs/01-baseline-audit.md` 的能力限制表。
 - **证据**：`src/client.rs:193-219`（`sand_usage_status`）
 - **问题**：把凭证发到 `cursor.com`（非 API 域名）扩大了凭证暴露面。虽然已在 `wasm.json` origins 白名单内，但不符合“域名最小权限”原则。
 - **需求条款**：9.3
@@ -163,6 +166,7 @@ Err(error) if !max_mode && !out.started
 ## 七、用量与错误（需求 10.x、11.x）
 
 ### P1-20 用量查询失败与额度耗尽未区分
+**状态**：`FIXED`（阶段四）。新增 `usage::Partial`，四个可选来源逐个记账，报告输出 `partial: true` 与 `failedSources` 明细；未开启 `sandUsageLookup` 时该来源进 `skippedSources` 而非 `failedSources`。测试 `usage::tests::a_failed_optional_source_is_reported_not_silently_empty`。
 - **证据**：`src/usage.rs:7-50`（`query()` 中 `unary_optional` 失败一律转 `None`）
 - **问题**：必需接口 `GetCurrentPeriodUsage` 用 `unary`（失败即错，正确）；但 `GetHardLimit` / grants / sand / plan 四个可选接口失败全部塌缩为 `None` / 空数组，`parse()` 无法区分“确实没有”与“查询失败”。用户看到“无额度”时无法判断是真用完还是接口挂了。
 - **需求条款**：10.2「查询失败 ≠ 额度耗尽」
@@ -207,7 +211,7 @@ Err(error) if !max_mode && !out.started
 | --- | --- |
 | 二·流式状态 | P0-01, P0-02, P1-03, P1-04, P1-05, P0-22（chat 部分） |
 | 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13（均已完成） |
-| 四·协议模型认证用量 | P1-14 ✅, P2-15, P1-16, P0-17 ✅, P1-18, P1-19, P1-20, P1-21 ✅ |
+| 四·协议模型认证用量 | P1-14 ✅, P1-16 ✅, P0-17 ✅, P1-18 ✅, P1-19 ✅, P1-20 ✅, P1-21 ✅；剩余 P2-15 |
 | 五·资源与日志 | P2-23 |
 | 六·工程结构与回归 | P0-22（补全）、集成测试 |
 | 七·文档与发布 | CHANGELOG / 安装包 / SHA256 |
