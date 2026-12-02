@@ -148,3 +148,54 @@ SMOKE PASS
 四次 0.2.0 冒烟汇总：TTFT 2.80 / 2.42 / 2.66 / **1.90** s；长流 41.5 / 49.0 / 43.6 / **46.8** s，全部为单条流、无断流、无提前收尾；用量稳定 2 窗口。
 
 交付产物本身（`git_commit=b8dfe18`、`worktree=clean`）已在真实宿主 + 真实账号上完成安装、认证、模型列举、目录刷新、用量查询、短对话与 46.8 秒长流转发。
+
+## 发版记录（v0.2.0）
+
+| 项 | 值 |
+| --- | --- |
+| 推送 | `git push origin main` → `04e8fbb..dec30dd` |
+| 标签 | `git tag -a v0.2.0 -m "Halo Cursor 0.2.0"`，已推送 |
+| CI 运行 | Check `46855350670`（main push）、release `46855366486`（tag push），均 `success` |
+| Release 页 | https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.0 |
+| 状态 | 非 draft、非 prerelease |
+
+### 发布产物（GitHub 下载实测）
+
+| 文件 | 大小 | 校验 |
+| --- | --- | --- |
+| `agent2api-wasm-halo-cursor-0.2.0.zip` | 222 079 B | SHA256 `8ed546595d4210c4f1a62c1107dc03042a48db696facd80ec5cdf73cf978277a`，`shasum -c` 通过 |
+| `agent2api-wasm-halo-cursor-0.2.0.zip.sha256` | 103 B | — |
+| `agent2api-wasm-halo-cursor-0.2.0.zip.build-info` | 144 B | `git_commit=dec30dd`、`worktree=clean` |
+
+zip 内容 6 项（`pack.json`、`wasm.json`、`halo-cursor.wasm`、`assets/`、`assets/logo.svg`、`assets/halo-cursor.svg`），`unzip -tq` 无错误。
+
+### 跨平台构建差异（如实记录）
+
+| 构建环境 | wasm SHA256 |
+| --- | --- |
+| 本地 macOS（rustc 1.100.0 aarch64-apple-darwin） | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279` |
+| CI ubuntu-latest（GitHub Actions） | `bbd116150dffab542698de9245777e21828d8e91c7e9c83e2d80e1cb9d79604a` |
+
+两者**不是同一份字节**，因为 Rust 的 wasm32 后端在 aarch64-darwin 与 x86_64-linux 上产生的代码不完全相同（构建路径、LLVM 版本与目标三元组差异）。这不影响功能：两个产物都通过同一套 59 单测 + 44 集成测试，且都已在本机宿主实测通过。
+
+**结论**：Release 上的产物以 `build-info` 里的 `git_commit` 与 `.sha256` 为准，跨平台哈希不要求一致。本报告前面记录的本机哈希对应本地构建，与 Release 产物哈希不同属预期。
+
+### Release 产物实测
+
+从 GitHub 下载的 `agent2api-wasm-halo-cursor-0.2.0.zip`（CI 构建，wasm 哈希 `bbd1161…`）装进本机宿主后冒烟：
+
+```
+PROGRESS: 15.0s, 281 content deltas, 1010 chars
+PROGRESS: 30.1s, 725 content deltas, 2764 chars
+PROGRESS: 45.1s, 966 content deltas, 3715 chars
+OK: plugin 0.2.0 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.58583333333334 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=2.74s, 1 content deltas
+OK: cursor/auto long chat: 46.7s one stream, 1233 content deltas, 4640 chars
+SMOKE PASS
+```
+
+**发布的产物本身**（而非本地构建）已验证：可安装、可认证、可列模型、可查用量、可转发短对话与 46.7 秒长流。跨平台哈希差异不影响功能。
