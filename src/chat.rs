@@ -511,6 +511,9 @@ impl StreamOut<'_> {
         if let Some(text) = delta["content"].as_str() {
             self.conversation.text.push_str(text);
         }
+        if let Some(text) = delta["reasoning_content"].as_str() {
+            self.conversation.reasoning.push_str(text);
+        }
         if delta.get("tool_calls").is_some() {
             self.conversation.tools_started = true;
         }
@@ -681,11 +684,19 @@ pub fn forward(body: Value) -> Result<()> {
                 // checkpoint is folded back, so repeated continuations cannot
                 // duplicate the transcript quadratically.
                 let partial = out.conversation.pending().to_string();
-                if !partial.is_empty() {
-                    context.push_message(json!({
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": partial}]
-                    }))?;
+                let thought = out.conversation.pending_reasoning().to_string();
+                if !partial.is_empty() || !thought.is_empty() {
+                    // Requirement 4.5: fold back exactly what this generation
+                    // produced since the last checkpoint, reasoning included, so
+                    // the continuation does not restart from a blank thought.
+                    let mut content = Vec::new();
+                    if !thought.is_empty() {
+                        content.push(json!({"type": "reasoning", "text": thought}));
+                    }
+                    if !partial.is_empty() {
+                        content.push(json!({"type": "text", "text": partial}));
+                    }
+                    context.push_message(json!({"role": "assistant", "content": content}))?;
                 }
                 context.push_message(json!({
                     "role": "user",
@@ -875,21 +886,17 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
     let mut batch = ToolCallState::default();
     let mut usage: Option<UsageState> = None;
     let mut empty_read_delay = client::EMPTY_READ_INITIAL_MS;
-    let mut tool_count_since = attempt.started_at;
 
     loop {
         let now = sdk::now();
         let idle = attempt.stream_idle(now);
 
-        // Requirement 5.2: never infer the end of a tool batch from silence.
-        // The batch is only closed once every declared call is answered.
-        let batch_ready = !decoder.has_partial_frame()
-            && (batch.ready()
-                // The upstream declared no count and every started tool is
-                // answered; treat it as a finished batch rather than waiting for
-                // a frame that will never come.
-                || (batch.settled_without_count()
-                    && now.saturating_sub(tool_count_since) >= timeouts.tool_count_wait_ms));
+        // Requirement 5.2: the end of a tool batch is a protocol signal, never a
+        // guess from silence. Only the declared count (field 27) can close a
+        // batch; an undeclared batch keeps waiting for the end frame, and a
+        // stream that goes quiet is reported as an error rather than finished
+        // early with half a reply missing.
+        let batch_ready = !decoder.has_partial_frame() && batch.ready();
         if batch_ready {
             let decision = decide_end(
                 StreamEnd::ToolBatchReady,
@@ -1080,7 +1087,6 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             let messages = proto::checked_fields_502(&frame.data)?;
             if !is_heartbeat(&messages) {
                 attempt.last_activity = sdk::now();
-                tool_count_since = attempt.last_activity;
             }
             for message in messages {
                 match message.num {
@@ -1271,7 +1277,11 @@ fn handle_exec(
                 let cid = {
                     let raw = proto::pb_str(&a, 3).replace('\n', "__");
                     if raw.is_empty() {
-                        format!("call_{}", hex::encode(client::random_bytes(12)?))
+                        // Requirement 5.4: the id the caller echoes back must map
+                        // one-to-one onto this call. The exec id is unique within
+                        // the request, so deriving from it keeps the mapping
+                        // reproducible; a random id could not be matched up.
+                        format!("call_{id}")
                     } else {
                         raw
                     }

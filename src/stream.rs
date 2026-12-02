@@ -35,7 +35,9 @@ pub struct Timeouts {
     pub stream_idle_ms: i64,
     /// Uplink heartbeat cadence.
     pub heartbeat_ms: i64,
-    /// A declared tool count may legitimately arrive late; it gets its own wait.
+    /// Diagnostic only. Requirement 5.2 forbids closing a tool batch on
+    /// silence, so this value never ends a batch; it is kept so the timeout
+    /// table stays a complete record of the deadlines the plugin reasons about.
     pub tool_count_wait_ms: i64,
     /// BidiAppend acknowledgement budget.
     pub append_timeout_ms: u64,
@@ -105,8 +107,12 @@ pub enum EndDecision {
 pub struct ConversationState {
     /// Visible text emitted so far, across all attempts.
     pub text: String,
+    /// Reasoning text emitted so far, across all attempts.
+    pub reasoning: String,
     /// Length of `text` already folded into the continuation transcript.
     pub continued_from: usize,
+    /// Length of `reasoning` already folded into the continuation transcript.
+    pub reasoning_from: usize,
     /// Any tool call reached the caller, so continuation is not allowed.
     pub tools_started: bool,
 }
@@ -117,10 +123,20 @@ impl ConversationState {
         &self.text[self.continued_from.min(self.text.len())..]
     }
 
+    /// Reasoning produced since the last continuation checkpoint.
+    ///
+    /// Requirement 4.5: the folded-back assistant turn must carry the reasoning
+    /// that produced the visible text, otherwise the continuation model sees a
+    /// truncated thought process and drifts.
+    pub fn pending_reasoning(&self) -> &str {
+        &self.reasoning[self.reasoning_from.min(self.reasoning.len())..]
+    }
+
     /// After a continuation, everything emitted so far is already in the
     /// transcript; start tracking from the new end.
     pub fn checkpoint(&mut self) {
         self.continued_from = self.text.len();
+        self.reasoning_from = self.reasoning.len();
     }
 }
 
@@ -250,21 +266,6 @@ impl ToolCallState {
             return false;
         }
         true
-    }
-
-    /// The upstream declared no count, but every tool it started has been
-    /// answered. Requirement 5.2 forbids inferring the end of a batch from
-    /// silence alone; this predicate is only consulted after the batch is
-    /// provably complete, and callers must treat an unconfirmed batch as a
-    /// protocol error rather than a clean stop.
-    pub fn settled_without_count(&self) -> bool {
-        self.expected == 0
-            && !self.emitted.is_empty()
-            && self.writing.iter().all(|id| {
-                self.started.contains(id)
-                    || self.emitted.contains(id)
-                    || self.completed.contains(id)
-            })
     }
 
     /// A declared batch that never arrived in full.
@@ -552,8 +553,7 @@ mod tests {
         // a half-finished tool turn.
         let conv = ConversationState {
             text: "partial".into(),
-            continued_from: 0,
-            tools_started: false,
+            ..Default::default()
         };
         let mut attempt = AttemptState::new(0);
         attempt.wrote = true;
@@ -698,5 +698,58 @@ mod tests {
         assert_eq!(conv.pending(), "");
         conv.text.push_str("def");
         assert_eq!(conv.pending(), "def");
+    }
+
+    #[test]
+    fn conversation_checkpoint_advances_reasoning_too() {
+        let mut conv = ConversationState::default();
+        conv.reasoning.push_str("think");
+        conv.text.push_str("answer");
+        assert_eq!(conv.pending_reasoning(), "think");
+        conv.checkpoint();
+        assert_eq!(conv.pending_reasoning(), "");
+        conv.reasoning.push_str("more");
+        assert_eq!(conv.pending_reasoning(), "more");
+        assert_eq!(conv.pending(), "");
+    }
+
+    #[test]
+    fn an_undeclared_tool_batch_is_never_closed_by_silence() {
+        // Requirement 5.2: without a declared count the batch stays open, so a
+        // slow upstream can never be mistaken for a finished tool turn.
+        let mut batch = ToolCallState::default();
+        batch.emitted.insert("call_1".into());
+        batch.started.insert("call_1".into());
+        assert!(!batch.ready());
+        assert!(!batch.incomplete());
+        // With a declared count the same state is not ready until it is met.
+        batch.expected = 2;
+        assert!(!batch.ready());
+        assert!(batch.incomplete());
+        batch.answered = 1;
+        assert!(batch.ready());
+    }
+
+    #[test]
+    fn a_touched_but_unanswered_batch_blocks_continuation() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let batch = ToolCallState {
+            observed: true,
+            ..Default::default()
+        };
+        let recovery = RecoveryState::new(1024);
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail("cursor_partial_stream")
+        );
     }
 }

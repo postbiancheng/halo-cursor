@@ -57,12 +57,14 @@
 - **修法**：把“发生过任何 exec 交互”也纳入禁止续接条件。
 
 ### P1-08 续接前不检查请求体大小
+**状态**：`FIXED`（阶段二）。`RecoveryState::new(first_body_bytes)` + `body_allows(next, &timeouts)`：先比 4 MiB 硬上限，再比「首次请求体 + 256 KiB 余量」；超限报 502 `cursor_partial_stream` 并写明两个字节数。测试：`stream::tests::recovery_rejects_oversized_transcript`。
 - **证据**：`src/chat.rs:672-685` 直接 `push_message` 往上下文追加，无任何体积校验
 - **问题**：每次续接都会追加一条 assistant 部分文本 + 一条 user 提示，上下文只增不减。长流多次续接后，`build_run` 生成的请求会持续变大，但只在 `forward` 入口检查过 4 MiB（`src/chat.rs:617`）。
 - **需求条款**：4.5「恢复前查请求体大小、防上下文膨胀」
 - **修法**：续接前估体积，超阈值则停止续接并如实报错。
 
 ### P1-09 续接上下文构造把整段 partial 重复写回
+**状态**：`FIXED`（阶段三）。`ConversationState` 新增 `reasoning` / `reasoning_from` 与 `pending_reasoning()`，`checkpoint()` 同时推进两条边界；续接回填的 assistant 消息现在按 reasoning→text 顺序携带增量内容。测试：`stream::tests::conversation_checkpoint_advances_reasoning_too`。
 - **证据**：`src/chat.rs:672-682`
 - **问题**：`partial` 取的是 `out.text[continued_from..]`，这个边界处理本身是对的（避免重复），但注入的 assistant 消息只有 text，丢失了同一段里可能存在的 reasoning 内容。若上游依赖 reasoning 上下文，续写质量会下降。
 - **需求条款**：4.5
@@ -71,6 +73,7 @@
 ## 三、工具调用（需求 5.1–5.4）
 
 ### P0-10 工具参数解析失败静默回退 `{}`
+**状态**：`FIXED`（阶段二）。`parse_args` 返回 `Result<Value>`，空输入仍是 `Ok({})`，非法 JSON 报 400 `cursor_invalid_tool_args`。测试：`chat::tests::parse_args_rejects_malformed_json_instead_of_inventing_an_object`。
 - **证据**：`src/chat.rs:47-49`
 ```rust
 fn parse_args(raw: &str) -> Value {
@@ -82,6 +85,7 @@ fn parse_args(raw: &str) -> Value {
 - **修法**：返回 400 并指明是第几条消息的第几个工具调用。
 
 ### P0-11 工具批靠静默时间推断结束
+**状态**：`FIXED`（阶段三）。删除 `ToolCallState::settled_without_count` 与 30 s 静默收尾路径，`run_attempt` 的批次结束条件收敛为 `!decoder.has_partial_frame() && batch.ready()`（仅认上游声明的计数）。未声明计数的批次只等结束帧，静默超时按 `StreamEnd::StreamIdle` 报错而不是假成功。测试：`stream::tests::an_undeclared_tool_batch_is_never_closed_by_silence`。
 - **证据**：`src/chat.rs:784-793`（`quiet_without_count`）、`src/chat.rs:857-860`
 ```rust
 if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
@@ -94,12 +98,14 @@ if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
 - **修法**：无计数时不靠时间收尾，只等上游结束帧；静默只用于诊断不做终止。
 
 ### P1-12 工具调用 ID 不保证一一对应
+**状态**：`FIXED`（阶段三）。缺失 ID 时改用 `format!("call_{id}")`（exec 消息 field 1 的请求内唯一序号），不再随机生成，同请求内可稳定对应且可重现。
 - **证据**：`src/chat.rs:1139-1146`（`cid` 缺失时用 `call_{random}` 生成）、`src/chat.rs:1006`（`batch.emitted.insert(id)`）
 - **问题**：上游未给调用 ID 时插件自造一个随机 ID。这本身合理，但自造 ID 与后续用户回传的 `tool_call_id` 无法建立稳定对应关系；若同一次请求里出现两个缺失 ID 的调用，两者都是随机值，用户侧无法区分。
 - **需求条款**：5.4「ID 一一对应」
 - **修法**：自造 ID 改为确定性序号（含请求内 index），保证可重现。
 
 ### P2-13 `parse_args` 的第二个调用点同样静默
+**状态**：`FIXED`（随 P0-10，阶段二）。两处调用点均改为 `parse_args(raw)?`。
 - **证据**：`src/chat.rs:198`
 - **问题**：与 P0-10 同一函数，修 P0-10 时一并覆盖。
 
@@ -170,7 +176,7 @@ Err(error) if !max_mode && !out.started
 ## 八、工程与测试（需求 13.x、15.x、16.x）
 
 ### P0-22 `chat.rs` 与 `proto.rs` 零单测
-**状态**：`PARTIAL`（阶段二）。`chat.rs` 已有 4 个单测、`stream.rs` 14 个；`proto.rs` 仍为零，留待阶段六补帧解码测试。
+**状态**：`PARTIAL`（阶段三）。`chat.rs` 4 个、`stream.rs` 17 个；`proto.rs` 仍为零，留待阶段六补帧解码测试。
 - **证据**：两文件均无 `#[cfg(test)]`
 - **问题**：最复杂的两个模块完全没有回归保护。上文列出的 P0-01、P0-02、P0-10、P0-11 全在这两个文件里，改了无法验证。
 - **需求条款**：15.1
@@ -198,7 +204,7 @@ Err(error) if !max_mode && !out.started
 | 阶段 | 处理问题 |
 | --- | --- |
 | 二·流式状态 | P0-01, P0-02, P1-03, P1-04, P1-05, P0-22（chat 部分） |
-| 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13 |
+| 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13（均已完成） |
 | 四·协议模型认证用量 | P1-14, P2-15, P1-16, P0-17, P1-18, P1-19, P1-20, P1-21 |
 | 五·资源与日志 | P2-23 |
 | 六·工程结构与回归 | P0-22（补全）、集成测试 |
