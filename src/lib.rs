@@ -5,6 +5,7 @@ mod config;
 mod errors;
 mod models;
 mod proto;
+mod stream;
 mod usage;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};

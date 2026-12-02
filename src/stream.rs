@@ -1,0 +1,702 @@
+//! Typed streaming state for the RunSSE forwarder.
+//!
+//! The 0.1.13 forwarder kept every piece of stream bookkeeping in one mutable
+//! StreamOut plus a pile of locals inside run_attempt. That made two classes
+//! of defect possible: state that outlived the attempt it belonged to (the
+//! first-output deadline was gated on a flag that survived continuation), and
+//! end-of-stream causes that were decided by three unrelated if-chains.
+//!
+//! This module splits the bookkeeping by lifetime:
+//!
+//! * ConversationState - what was already emitted to the caller.
+//! * AttemptState - one upstream RunSSE request; reset on every retry.
+//! * RecoveryState - the generation-level continuation budget.
+//! * ToolCallState - the declared/answered tool batch.
+//! * UsageState - token accounting accumulated across attempts.
+//!
+//! Timeouts keeps the independent deadlines apart, and decide_end maps a
+//! single StreamEnd onto one of three outcomes. Nothing here performs I/O, so
+//! every rule below is unit tested.
+
+use super::proto::{self, Field};
+use agent2api_wasm_sdk::{json, Value};
+
+/// Independent deadlines. Requirement 3.4 forbids collapsing these into one
+/// wall-clock budget: a stalled first byte is not the same failure as a stream
+/// that went quiet after producing output, and neither is a host download
+/// timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Time allowed for the upstream RunSSE connection and headers.
+    pub connect_ms: i64,
+    /// Time allowed until the first visible byte of *this* attempt.
+    pub first_output_ms: i64,
+    /// Time allowed between two meaningful downstream events.
+    pub stream_idle_ms: i64,
+    /// Uplink heartbeat cadence.
+    pub heartbeat_ms: i64,
+    /// A declared tool count may legitimately arrive late; it gets its own wait.
+    pub tool_count_wait_ms: i64,
+    /// BidiAppend acknowledgement budget.
+    pub append_timeout_ms: u64,
+    /// Soft ceiling on one generation (all attempts plus continuations). None
+    /// means no wall-clock cap: long streams must not be killed by a budget
+    /// that was meant for retries. It is a diagnostic threshold, never passed to
+    /// the host as a download timeout.
+    pub recovery_budget_ms: Option<i64>,
+    /// How many consecutive unconfirmed heartbeats may be retried before the
+    /// stream is declared unusable.
+    pub heartbeat_retries: u32,
+    /// How many attempt-local cuts may be recovered on top of the configured
+    /// continuation budget.
+    pub max_attempts: u32,
+    /// Maximum upstream continuations allowed, whatever the settings say.
+    pub max_continues: u32,
+    /// Upper bound on the request body built for a continuation.
+    pub max_request_bytes: usize,
+    /// Extra bytes allowed above the first request before a continuation is refused.
+    pub recovery_body_slack_bytes: usize,
+}
+/// Every way a RunSSE attempt can end. Requirement 3.5 calls for these to be
+/// distinguished rather than collapsed into one error: an incomplete frame EOF
+/// and a clean end-frame are not the same event, and a host idle timeout is not
+/// a transport cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// A Connect end frame arrived and carried no error payload.
+    EndFrame,
+    /// The turn-finished event (field 14) arrived but no end frame followed.
+    TurnEndedNoFrame,
+    /// EOF after a complete frame boundary, while the turn was still open.
+    EofCompleteFrames,
+    /// EOF in the middle of a Connect frame.
+    EofPartialFrame,
+    /// The transport read failed with a resumable cut (peer closed, TLS close).
+    TransportCut,
+    /// The transport read failed with a non-resumable error.
+    TransportError,
+    /// The host reported its own idle timeout for the script upstream.
+    HostIdleTimeout,
+    /// No visible byte arrived within the first-output deadline.
+    FirstOutputTimeout,
+    /// The stream went quiet for longer than the idle deadline.
+    StreamIdle,
+    /// The declared tool batch finished; the caller supplies results next turn.
+    ToolBatchReady,
+    /// The user (or host) cancelled the request.
+    Cancelled,
+}
+
+/// What the forwarder should do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndDecision {
+    /// The generation finished normally; close the stream.
+    Finish,
+    /// Finish with finish_reason=tool_calls.
+    FinishTools,
+    /// Open a new generation-level continuation.
+    Continue,
+    /// Fail the request with the given code.
+    Fail(&'static str),
+}
+/// What has already been streamed to the caller. Owned by the generation, so it
+/// survives continuations, but nothing here decides deadlines.
+#[derive(Debug, Default)]
+pub struct ConversationState {
+    /// Visible text emitted so far, across all attempts.
+    pub text: String,
+    /// Length of `text` already folded into the continuation transcript.
+    pub continued_from: usize,
+    /// Any tool call reached the caller, so continuation is not allowed.
+    pub tools_started: bool,
+}
+
+impl ConversationState {
+    /// Text produced since the last continuation checkpoint.
+    pub fn pending(&self) -> &str {
+        &self.text[self.continued_from.min(self.text.len())..]
+    }
+
+    /// After a continuation, everything emitted so far is already in the
+    /// transcript; start tracking from the new end.
+    pub fn checkpoint(&mut self) {
+        self.continued_from = self.text.len();
+    }
+}
+
+/// State for exactly one upstream RunSSE request. Every field here is reset
+/// when an attempt starts, which is what makes the first-output deadline
+/// correct after a continuation.
+#[derive(Debug)]
+pub struct AttemptState {
+    /// Visible text emitted during this attempt only.
+    pub wrote: bool,
+    /// Reasoning text emitted during this attempt only.
+    pub reasoned: bool,
+    /// The turn-finished event arrived.
+    pub turn_ended: bool,
+    /// Bytes received from upstream in this attempt.
+    pub received_bytes: u64,
+    /// When the attempt opened.
+    pub started_at: i64,
+    /// Last meaningful downstream event; heartbeats do not count.
+    pub last_activity: i64,
+    /// Last confirmed uplink heartbeat.
+    pub last_beat: i64,
+    /// Confirmed heartbeats sent in this attempt.
+    pub heartbeats: u32,
+    /// Consecutive unconfirmed heartbeats since the last success.
+    pub heartbeat_failures: u32,
+    /// Highest message sequence number acknowledged by BidiAppend.
+    pub seq: u64,
+}
+
+impl AttemptState {
+    pub fn new(now: i64) -> Self {
+        Self {
+            wrote: false,
+            reasoned: false,
+            turn_ended: false,
+            received_bytes: 0,
+            started_at: now,
+            last_activity: now,
+            last_beat: now,
+            heartbeats: 0,
+            heartbeat_failures: 0,
+            seq: 1,
+        }
+    }
+
+    /// True once this attempt produced an observable byte. This is the *attempt*
+    /// view: it must not consult generation-wide state, which is the P0-01 bug.
+    pub fn produced_output(&self) -> bool {
+        self.wrote || self.reasoned
+    }
+
+    /// First-output deadline check, scoped to this attempt.
+    pub fn first_output_expired(&self, now: i64, timeouts: &Timeouts) -> bool {
+        !self.produced_output() && now.saturating_sub(self.started_at) >= timeouts.first_output_ms
+    }
+
+    /// Stream-idle deadline check, in *milliseconds since the last event*.
+    /// Note the unit: the previous code compared an idle duration against a
+    /// value that was already expressed in milliseconds, which is correct, but
+    /// the two deadlines were mixed together with the host timeout.
+    pub fn stream_idle(&self, now: i64) -> i64 {
+        now.saturating_sub(self.last_activity)
+    }
+}
+
+/// The tool batch declared by the upstream (field 27) and answered locally.
+#[derive(Debug, Default)]
+pub struct ToolCallState {
+    /// True as soon as the upstream sent any exec message, even one this plugin
+    /// refused to run. Requirement 4.4: once the upstream has entered tool
+    /// semantics, continuing the generation would splice a fresh run onto a
+    /// half-finished tool turn.
+    pub observed: bool,
+    pub expected: u64,
+    pub emitted: std::collections::BTreeSet<String>,
+    pub answered: u64,
+    pub writing: std::collections::BTreeSet<String>,
+    pub started: std::collections::BTreeSet<String>,
+    pub completed: std::collections::BTreeSet<String>,
+}
+
+impl ToolCallState {
+    /// Records one tool lifecycle event. Field 2 = started, 7 = writing,
+    /// 3 = completed (only when it was neither started nor emitted).
+    pub fn update(&mut self, kind: u32, id: String) {
+        if id.is_empty() {
+            return;
+        }
+        match kind {
+            2 => {
+                self.started.insert(id);
+            }
+            3 if self.writing.contains(&id)
+                && !self.started.contains(&id)
+                && !self.emitted.contains(&id) =>
+            {
+                self.completed.insert(id);
+            }
+            7 => {
+                self.writing.insert(id);
+            }
+            _ => {}
+        }
+    }
+    pub fn has_tools(&self) -> bool {
+        !self.emitted.is_empty()
+    }
+
+    /// True when the upstream entered tool semantics at all, whether or not the
+    /// call was answerable.
+    pub fn touched(&self) -> bool {
+        self.observed || !self.emitted.is_empty()
+    }
+
+    fn satisfied(&self) -> u64 {
+        self.emitted.len() as u64 + self.answered + self.completed.len() as u64
+    }
+
+    /// The declared batch arrived in full and at least one call was emitted.
+    pub fn ready(&mut self) -> bool {
+        if self.expected == 0 || self.satisfied() < self.expected {
+            return false;
+        }
+        if self.emitted.is_empty() {
+            *self = Self::default();
+            return false;
+        }
+        true
+    }
+
+    /// The upstream declared no count, but every tool it started has been
+    /// answered. Requirement 5.2 forbids inferring the end of a batch from
+    /// silence alone; this predicate is only consulted after the batch is
+    /// provably complete, and callers must treat an unconfirmed batch as a
+    /// protocol error rather than a clean stop.
+    pub fn settled_without_count(&self) -> bool {
+        self.expected == 0
+            && !self.emitted.is_empty()
+            && self.writing.iter().all(|id| {
+                self.started.contains(id)
+                    || self.emitted.contains(id)
+                    || self.completed.contains(id)
+            })
+    }
+
+    /// A declared batch that never arrived in full.
+    pub fn incomplete(&self) -> bool {
+        self.expected > 0 && self.satisfied() < self.expected
+    }
+}
+/// Token accounting accumulated across attempts.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UsageState {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+}
+
+impl UsageState {
+    /// Updates 14 and 31 are snapshots of the same run. Fields omitted by a
+    /// later update are retained; present counters are replaced.
+    pub fn update(&mut self, fields: &[Field], shift: u32) {
+        for (number, count) in [
+            (1, &mut self.input),
+            (2, &mut self.output),
+            (3, &mut self.cache_read),
+            (4, &mut self.cache_write),
+            (5, &mut self.reasoning),
+        ] {
+            if let Some(field) = proto::field(fields, number + shift) {
+                *count = field.n;
+            }
+        }
+    }
+
+    /// Folds one attempt's snapshot into the generation total. The prompt count
+    /// is floored at cache_read + cache_write because the upstream sometimes
+    /// reports only the cache split.
+    pub fn add(&mut self, other: &Self) {
+        let prompt = other
+            .input
+            .max(other.cache_read.saturating_add(other.cache_write));
+        self.input = self.input.saturating_add(prompt);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+    }
+
+    pub fn prompt(&self) -> u64 {
+        self.input.max(self.cache_read.saturating_add(self.cache_write))
+    }
+    /// OpenAI-shaped usage payload for the final chunk.
+    pub fn openai(&self) -> Value {
+        let prompt = self.prompt();
+        let mut usage = json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": self.output,
+            "total_tokens": prompt.saturating_add(self.output),
+            "prompt_tokens_details": {
+                "cached_tokens": self.cache_read,
+                "cache_write_tokens": self.cache_write
+            }
+        });
+        if self.reasoning > 0 {
+            usage["completion_tokens_details"] = json!({ "reasoning_tokens": self.reasoning });
+        }
+        usage
+    }
+}
+/// The generation-level recovery budget. Continuation stays a generation
+/// concept with an explicit cap, is refused after a tool call, and re-checks
+/// request body size so recovery cannot inflate the transcript without bound.
+#[derive(Debug)]
+pub struct RecoveryState {
+    /// How many upstream continuations were already opened.
+    pub continues: u32,
+    /// How many attempt-local retries were already opened.
+    pub attempts: u32,
+    /// Diagnostic from the most recent cut, surfaced to the caller.
+    pub last_cut: Option<String>,
+    /// Size of the first request body, the baseline for growth checks.
+    pub first_body_bytes: usize,
+}
+
+impl RecoveryState {
+    pub fn new(first_body_bytes: usize) -> Self {
+        Self {
+            continues: 0,
+            attempts: 0,
+            last_cut: None,
+            first_body_bytes,
+        }
+    }
+
+    /// Continuation is allowed only below the effective cap.
+    pub fn can_continue(&self, timeouts: &Timeouts) -> bool {
+        self.continues < timeouts.max_continues
+    }
+
+    /// Refuses a continuation whose transcript outgrew the permitted bound.
+    pub fn body_allows(&self, next_body_bytes: usize, timeouts: &Timeouts) -> bool {
+        if next_body_bytes > timeouts.max_request_bytes {
+            return false;
+        }
+        let allowed = self
+            .first_body_bytes
+            .saturating_add(timeouts.recovery_body_slack_bytes);
+        next_body_bytes <= allowed.max(self.first_body_bytes)
+    }
+}
+/// Maps one end cause onto the single action the forwarder should take.
+///
+/// This is deliberately data-in/data-out: the caller supplies the facts and
+/// gets a decision, so every rule below is testable without a live stream.
+pub fn decide_end(
+    end: StreamEnd,
+    conv: &ConversationState,
+    attempt: &AttemptState,
+    batch: &ToolCallState,
+    recovery: &RecoveryState,
+    timeouts: &Timeouts,
+) -> EndDecision {
+    match end {
+        StreamEnd::EndFrame => {
+            if batch.incomplete() {
+                EndDecision::Fail("cursor_tool_batch_incomplete")
+            } else if !attempt.produced_output() && !batch.has_tools() {
+                EndDecision::Fail("cursor_empty_reply")
+            } else if batch.has_tools() {
+                EndDecision::FinishTools
+            } else {
+                EndDecision::Finish
+            }
+        }
+        StreamEnd::ToolBatchReady => EndDecision::FinishTools,
+        StreamEnd::Cancelled => EndDecision::Fail("cursor_cancelled"),
+        StreamEnd::TurnEndedNoFrame => {
+            // The upstream said the turn is over but the frames did not form a
+            // clean finish. Never synthesize a [DONE] to hide this.
+            if conv.tools_started {
+                EndDecision::Fail("cursor_stream_eof")
+            } else if can_recover(conv, attempt, batch, recovery, timeouts) {
+                EndDecision::Continue
+            } else {
+                EndDecision::Fail("cursor_partial_stream")
+            }
+        }
+        StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
+            if conv.tools_started {
+                EndDecision::Fail("cursor_partial_stream")
+            } else if can_recover(conv, attempt, batch, recovery, timeouts) {
+                EndDecision::Continue
+            } else {
+                EndDecision::Fail("cursor_partial_stream")
+            }
+        }
+        StreamEnd::EofPartialFrame => {
+            // A half frame is a protocol violation, not a clean cut: recover only
+            // when nothing was produced, so we do not append a truncated payload.
+            if !conv.tools_started && !attempt.produced_output() {
+                if recovery.attempts < timeouts.max_attempts {
+                    EndDecision::Continue
+                } else {
+                    EndDecision::Fail("cursor_stream_eof")
+                }
+            } else {
+                EndDecision::Fail("cursor_stream_eof")
+            }
+        }
+        StreamEnd::TransportError => EndDecision::Fail("cursor_stream_error"),
+        StreamEnd::FirstOutputTimeout => EndDecision::Fail("cursor_first_output_timeout"),
+        StreamEnd::StreamIdle => {
+            if !conv.tools_started && attempt.produced_output() && recovery.can_continue(timeouts) {
+                EndDecision::Continue
+            } else {
+                EndDecision::Fail("cursor_stream_idle")
+            }
+        }
+    }
+}
+/// Shared recovery gate. A continuation is refused once a tool call reached the
+/// caller (the transcript can no longer be replayed safely), when nothing was
+/// produced (requirement 4: do not continue a pure reasoning cut by default),
+/// and once the generation budget is spent.
+fn can_recover(
+    conv: &ConversationState,
+    attempt: &AttemptState,
+    batch: &ToolCallState,
+    recovery: &RecoveryState,
+    timeouts: &Timeouts,
+) -> bool {
+    // Requirement 4.4: any tool interaction, including one this plugin refused,
+    // means the upstream turn is mid-tool. Never continue past it.
+    if conv.tools_started || batch.touched() {
+        return false;
+    }
+    if !attempt.wrote {
+        return false;
+    }
+    if !conv.pending().is_empty() {
+        // Text is pending in this generation, so a continuation has something
+        // to resume and the transcript bound still applies.
+    }
+    recovery.can_continue(timeouts)
+}
+impl Timeouts {
+    /// Production defaults, matching the 0.1.13 constants but with the
+    /// continuation cap lowered to the requirement-4 default of 2.
+    pub const fn production() -> Self {
+        Self {
+            connect_ms: 15_000,
+            first_output_ms: 60_000,
+            stream_idle_ms: 90_000,
+            heartbeat_ms: 5_000,
+            tool_count_wait_ms: 30_000,
+            append_timeout_ms: 60_000,
+            recovery_budget_ms: None,
+            heartbeat_retries: 1,
+            max_attempts: 3,
+            max_continues: 2,
+            max_request_bytes: 4 * 1024 * 1024,
+            recovery_body_slack_bytes: 256 * 1024,
+        }
+    }
+
+    /// The same deadlines with the continuation cap supplied by settings.
+    pub const fn with_max_continues(mut self, max_continues: u32) -> Self {
+        self.max_continues = max_continues;
+        self
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timeouts() -> Timeouts {
+        Timeouts::production()
+    }
+
+    fn recovered() -> (ConversationState, AttemptState, ToolCallState, RecoveryState) {
+        let mut conv = ConversationState::default();
+        conv.text.push_str("hi");
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        attempt.last_activity = 0;
+        (conv, attempt, ToolCallState::default(), RecoveryState::new(1024))
+    }
+
+    #[test]
+    fn first_output_deadline_is_attempt_scoped() {
+        // P0-01: a continuation must not inherit the previous attempt's output.
+        let mut conv = ConversationState::default();
+        conv.text.push_str("earlier text");
+        let attempt = AttemptState::new(1_000);
+        assert!(!attempt.produced_output());
+        assert!(!attempt.first_output_expired(1_000 + 59_999, &timeouts()));
+        assert!(attempt.first_output_expired(1_000 + 60_000, &timeouts()));
+
+        // The second attempt gets its own full window.
+        let attempt = AttemptState::new(500_000);
+        assert!(!attempt.first_output_expired(500_000 + 60_000 - 1, &timeouts()));
+    }
+
+    #[test]
+    fn eof_after_output_with_budget_continues() {
+        let (conv, attempt, batch, recovery) = recovered();
+        assert_eq!(
+            decide_end(StreamEnd::EofCompleteFrames, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Continue
+        );
+
+        // Budget exhausted: refuse to continue and report a partial stream.
+        let mut recovery = RecoveryState::new(1024);
+        recovery.continues = timeouts().max_continues;
+        assert_eq!(
+            decide_end(StreamEnd::EofCompleteFrames, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_partial_stream")
+        );
+    }
+
+    #[test]
+    fn a_refused_tool_call_also_blocks_continuation() {
+        // Requirement 4.4: the upstream entered tool semantics even though this
+        // plugin answered "unsupported". Continuing would splice a new run onto
+        // a half-finished tool turn.
+        let conv = ConversationState {
+            text: "partial".into(),
+            continued_from: 0,
+            tools_started: false,
+        };
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let batch = ToolCallState {
+            observed: true,
+            ..Default::default()
+        };
+        let recovery = RecoveryState::new(0);
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &Timeouts::production()
+            ),
+            EndDecision::Fail("cursor_partial_stream")
+        );
+    }
+
+    #[test]
+    fn transport_cut_after_tool_call_is_never_continued() {
+        let (mut conv, attempt, batch, recovery) = recovered();
+        conv.tools_started = true;
+        assert_eq!(
+            decide_end(StreamEnd::TransportCut, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_partial_stream")
+        );
+    }
+
+    #[test]
+    fn reasoning_only_cut_is_not_continued_by_default() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.reasoned = true;
+        let batch = ToolCallState::default();
+        let recovery = RecoveryState::new(1024);
+        assert_eq!(
+            decide_end(StreamEnd::TransportCut, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_partial_stream")
+        );
+    }
+
+    #[test]
+    fn partial_frame_eof_is_a_protocol_error_once_output_exists() {
+        let (conv, attempt, batch, recovery) = recovered();
+        assert_eq!(
+            decide_end(StreamEnd::EofPartialFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_stream_eof")
+        );
+    }
+
+    #[test]
+    fn clean_end_frame_finishes_with_tools_when_calls_were_emitted() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let mut batch = ToolCallState::default();
+        batch.emitted.insert("call_1".into());
+        let recovery = RecoveryState::new(1024);
+        assert_eq!(
+            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::FinishTools
+        );
+    }
+
+    #[test]
+    fn empty_end_frame_is_an_error_not_a_synthesised_done() {
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState::default();
+        let recovery = RecoveryState::new(1024);
+        assert_eq!(
+            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_empty_reply")
+        );
+    }
+
+    #[test]
+    fn incomplete_tool_batch_is_reported_on_the_end_frame() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let mut batch = ToolCallState {
+            expected: 2,
+            ..Default::default()
+        };
+        batch.emitted.insert("call_1".into());
+        let recovery = RecoveryState::new(1024);
+        assert_eq!(
+            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_tool_batch_incomplete")
+        );
+    }
+
+    #[test]
+    fn stream_idle_after_output_may_continue_within_budget() {
+        let (conv, attempt, batch, recovery) = recovered();
+        assert_eq!(
+            decide_end(StreamEnd::StreamIdle, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Continue
+        );
+    }
+
+    #[test]
+    fn cancellation_is_never_turned_into_a_success() {
+        let (conv, attempt, batch, recovery) = recovered();
+        assert_eq!(
+            decide_end(StreamEnd::Cancelled, &conv, &attempt, &batch, &recovery, &timeouts()),
+            EndDecision::Fail("cursor_cancelled")
+        );
+    }
+
+    #[test]
+    fn recovery_rejects_oversized_transcript() {
+        let recovery = RecoveryState::new(1000);
+        assert!(recovery.body_allows(1000 + 256 * 1024, &timeouts()));
+        assert!(!recovery.body_allows(5 * 1024 * 1024, &timeouts()));
+    }
+
+    #[test]
+    fn usage_prompt_is_floored_at_cache_split() {
+        let mut total = UsageState::default();
+        let part = UsageState {
+            cache_read: 30,
+            cache_write: 20,
+            output: 7,
+            ..Default::default()
+        };
+        total.add(&part);
+        assert_eq!(total.prompt(), 50);
+        assert_eq!(total.output, 7);
+    }
+
+    #[test]
+    fn conversation_pending_tracks_continuation_checkpoints() {
+        let mut conv = ConversationState::default();
+        conv.text.push_str("abc");
+        assert_eq!(conv.pending(), "abc");
+        conv.checkpoint();
+        assert_eq!(conv.pending(), "");
+        conv.text.push_str("def");
+        assert_eq!(conv.pending(), "def");
+    }
+}

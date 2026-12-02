@@ -4,8 +4,16 @@ use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 /// exists under `~/.local/share/cursor-agent/versions`.
 pub const DEFAULT_CLIENT_VERSION: &str = "2026.09.26-dd393fe";
 pub const REASONING_AUTO: &str = "auto";
-/// Default retry budget for recognized RunSSE transport and host idle failures.
-pub const DEFAULT_MAX_STREAM_CONTINUES: u32 = 32;
+/// Default continuation budget for recognized RunSSE transport and host idle
+/// failures. Requirement 4.2: the default is 2 and the ceiling is 5, so a
+/// misconfigured settings file cannot turn one generation into a retry storm.
+pub const DEFAULT_MAX_STREAM_CONTINUES: u32 = 2;
+/// Hard ceiling for `maxStreamContinues`.
+pub const MAX_STREAM_CONTINUES_LIMIT: u32 = 5;
+/// Whether the plugin may retry a request with Max Mode after Cursor rejects it.
+/// Requirement 8 forbids switching the billing tier on silently, so this is an
+/// explicit, default-off setting.
+pub const DEFAULT_AUTO_MAX_MODE: bool = false;
 
 pub fn schema() -> Value {
     json!({
@@ -54,8 +62,15 @@ pub fn schema() -> Value {
                 "type": "number",
                 "default": DEFAULT_MAX_STREAM_CONTINUES,
                 "minimum": 0,
-                "maximum": 256,
-                "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写。"
+                "maximum": MAX_STREAM_CONTINUES_LIMIT,
+                "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写，默认 2，上限 5。"
+            },
+            {
+                "key": "autoMaxMode",
+                "label": "自动重试 Max Mode",
+                "type": "boolean",
+                "default": DEFAULT_AUTO_MAX_MODE,
+                "description": "Cursor 因额度要求 Max Mode 时，是否自动以 Max Mode 重试一次。默认关闭；开启后会按更高计费档位请求，并在诊断信息中注明。"
             }
         ]
     })
@@ -70,9 +85,18 @@ pub fn max_stream_continues() -> u32 {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
-        .filter(|count| *count <= 256)
+        .filter(|count| *count <= MAX_STREAM_CONTINUES_LIMIT as u64)
         .map(|count| count as u32)
         .unwrap_or(DEFAULT_MAX_STREAM_CONTINUES)
+}
+
+/// Whether a Max Mode retry is permitted. Absent or unparsable settings mean
+/// "no": the billing tier is never raised by default.
+pub fn auto_max_mode() -> bool {
+    sdk::settings::get("autoMaxMode")
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(DEFAULT_AUTO_MAX_MODE)
 }
 
 /// Header value Cursor expects: `cli-<yyyy.mm.dd-hash>` (Magpie/`cursor-agent`).

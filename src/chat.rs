@@ -3,20 +3,24 @@
 use super::{
     auth, client, config, errors, models,
     proto::{self, Field, FrameDecoder, Pb},
+    stream::{
+        decide_end, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd,
+        Timeouts, ToolCallState, UsageState,
+    },
 };
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const NS: &str = "tools";
 const CALL: &str = "CallDynamicTool";
 const NO_RESULT: &str = "Tool use was interrupted and did not produce a result.";
-const HEARTBEAT_MS: i64 = 5_000;
-const FIRST_OUTPUT_MS: i64 = 60_000;
-const STALL_MS: i64 = 90_000;
-const TOOL_COUNT_WAIT_MS: i64 = 30_000;
-const APPEND_TIMEOUT_MS: u64 = 60_000;
-const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// Deadlines and caps for one forward call. Requirement 3.4 keeps the six
+/// deadlines independent; requirement 4 caps continuation at the configured
+/// value rather than at a hard-coded 32.
+fn timeouts() -> Timeouts {
+    Timeouts::production().with_max_continues(config::max_stream_continues())
+}
 /// Soft-continue starts a new RunSSE after a recognized transport or host
 /// stream-idle failure; this is a new generation request, not server-side resume.
 /// The budget lives in the plugin settings (`maxStreamContinues`, default
@@ -44,8 +48,18 @@ fn reasoning_of(message: &Value) -> String {
         .to_string()
 }
 
-fn parse_args(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+/// Parses tool-call arguments without inventing a value.
+///
+/// Requirement 5.3 forbids falling back to `{}`: silently substituting an empty
+/// object makes a malformed call look like a call with no parameters, which the
+/// upstream then executes with the wrong shape. Unparsable arguments are
+/// reported to the caller as an invalid request instead.
+fn parse_args(raw: &str) -> Result<Value> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(raw)
+        .map_err(|_| Error::http(400, "工具调用参数不是有效 JSON").with_code("cursor_invalid_tool_args"))
 }
 
 struct ToolDef {
@@ -195,7 +209,7 @@ fn conversation_blobs(body: &Value, tools: &[ToolDef]) -> Result<(Vec<Vec<u8>>, 
                 for call in m["tool_calls"].as_array().into_iter().flatten() {
                     let name = call["function"]["name"].as_str().unwrap_or("");
                     let args_raw = call["function"]["arguments"].as_str().unwrap_or("{}");
-                    let args = parse_args(args_raw);
+                    let args = parse_args(args_raw)?;
 
                     let id = call["id"].as_str().unwrap_or("").to_string();
                     content.push(json!({
@@ -431,7 +445,13 @@ fn model_params(body: &Value) -> (bool, Vec<(String, String)>) {
     (max_mode, params)
 }
 
-pub(crate) fn bidi_append(headers: &Value, request_id: &str, msg: &[u8], seq: u64) -> Result<()> {
+pub(crate) fn bidi_append(
+    headers: &Value,
+    request_id: &str,
+    msg: &[u8],
+    seq: u64,
+    append_timeout_ms: u64,
+) -> Result<()> {
     let mut encoded = vec![0; msg.len() * 2];
     hex::encode_to_slice(msg, &mut encoded).expect("hex output is twice the input length");
     let body = Pb::new()
@@ -450,13 +470,13 @@ pub(crate) fn bidi_append(headers: &Value, request_id: &str, msg: &[u8], seq: u6
         error.code = Some("cursor_append_unconfirmed".into());
         error
     };
-    let deadline = sdk::now().saturating_add(APPEND_TIMEOUT_MS as i64);
+    let deadline = sdk::now().saturating_add(append_timeout_ms as i64);
     let response = http::open_raw_timeout(
         "POST",
         &format!("{}/aiserver.v1.BidiService/BidiAppend", client::API),
         h,
         Some(&body),
-        APPEND_TIMEOUT_MS,
+        append_timeout_ms,
     )
     .map_err(unconfirmed)?;
     if !(200..300).contains(&response.status) {
@@ -466,46 +486,49 @@ pub(crate) fn bidi_append(headers: &Value, request_id: &str, msg: &[u8], seq: u6
     Ok(())
 }
 
+/// The downstream SSE writer. It owns presentation state only: what has been
+/// emitted to the caller and with which id/model. Stream bookkeeping lives in
+/// the typed states from `super::stream`, so a continuation can reset an
+/// attempt without disturbing what was already sent.
 struct StreamOut<'a> {
     model: &'a str,
     id: String,
-    started: bool,
+    /// True once the HTTP/SSE head was sent. This is a transport fact, not a
+    /// per-attempt one, and it must never gate a deadline.
+    head_sent: bool,
     created: i64,
-    text: String,
-    tools_started: bool,
-    usage: Option<TokenUsage>,
+    conversation: ConversationState,
+    usage: UsageState,
 }
 
 impl StreamOut<'_> {
     fn delta(&mut self, delta: Value) -> Result<()> {
-        if !self.started {
+        if !self.head_sent {
             sdk::stream_head(200)?;
-            self.started = true;
+            self.head_sent = true;
             self.emit(json!({"role":"assistant"}), Value::Null, None)?;
         }
         if let Some(text) = delta["content"].as_str() {
-            self.text.push_str(text);
+            self.conversation.text.push_str(text);
         }
         if delta.get("tool_calls").is_some() {
-            self.tools_started = true;
+            self.conversation.tools_started = true;
         }
         self.emit(delta, Value::Null, None)
     }
 
-    fn record_usage(&mut self, usage: Option<TokenUsage>) {
+    fn record_usage(&mut self, usage: Option<UsageState>) {
         if let Some(usage) = usage {
-            self.usage
-                .get_or_insert_with(TokenUsage::default)
-                .add(usage);
+            self.usage.add(&usage);
         }
     }
 
-    fn finish(&mut self, tools: bool, usage: Option<TokenUsage>) -> Result<()> {
+    fn finish(&mut self, tools: bool, usage: Option<UsageState>) -> Result<()> {
         self.record_usage(usage);
         self.emit(
             json!({}),
             json!(if tools { "tool_calls" } else { "stop" }),
-            self.usage.as_ref().map(TokenUsage::openai),
+            Some(self.usage.openai()),
         )?;
         sdk::stream_bytes(b"data: [DONE]\n\n")
     }
@@ -522,63 +545,6 @@ impl StreamOut<'_> {
             frame["usage"] = value;
         }
         sdk::stream_event(&frame)
-    }
-}
-
-#[derive(Default)]
-struct TokenUsage {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-    reasoning: u64,
-}
-
-impl TokenUsage {
-    fn update(&mut self, fields: &[Field], shift: u32) {
-        // Updates 14 and 31 are snapshots of the same run. Retain fields
-        // omitted by later updates and replace counters that are present.
-        for (number, count) in [
-            (1, &mut self.input),
-            (2, &mut self.output),
-            (3, &mut self.cache_read),
-            (4, &mut self.cache_write),
-            (5, &mut self.reasoning),
-        ] {
-            if let Some(field) = proto::field(fields, number + shift) {
-                *count = field.n;
-            }
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        let prompt = other
-            .input
-            .max(other.cache_read.saturating_add(other.cache_write));
-        self.input = self.input.saturating_add(prompt);
-        self.output = self.output.saturating_add(other.output);
-        self.cache_read = self.cache_read.saturating_add(other.cache_read);
-        self.cache_write = self.cache_write.saturating_add(other.cache_write);
-        self.reasoning = self.reasoning.saturating_add(other.reasoning);
-    }
-
-    fn openai(&self) -> Value {
-        let prompt = self
-            .input
-            .max(self.cache_read.saturating_add(self.cache_write));
-        let mut usage = json!({
-            "prompt_tokens": prompt,
-            "completion_tokens": self.output,
-            "total_tokens": prompt.saturating_add(self.output),
-            "prompt_tokens_details": {
-                "cached_tokens": self.cache_read,
-                "cache_write_tokens": self.cache_write
-            }
-        });
-        if self.reasoning > 0 {
-            usage["completion_tokens_details"] = json!({ "reasoning_tokens": self.reasoning });
-        }
-        usage
     }
 }
 
@@ -608,13 +574,21 @@ fn is_resumable_transport_cut(error: &Error) -> bool {
             && error.message.contains("脚本上游响应空闲超时"))
 }
 
+/// One attempt's outcome, expressed in the typed vocabulary of `super::stream`.
 enum AttemptEnd {
-    Done,
-    Continue(Option<TokenUsage>, Option<String>),
+    /// The generation is finished; the stream is closed by the caller.
+    Finished,
+    /// The attempt produced visible text and may be continued.
+    Continue(Option<UsageState>, Option<String>),
+    /// The attempt ended with a decision that is not "continue": the caller
+    /// closes the stream or fails the request. The decision is computed inside
+    /// the attempt because only it can see the live tool batch.
+    Ended(EndDecision, Option<UsageState>, Option<String>),
 }
 
 pub fn forward(body: Value) -> Result<()> {
-    if http::json_exceeds(&body, MAX_REQUEST_BYTES)? {
+    let timeouts = timeouts();
+    if http::json_exceeds(&body, timeouts.max_request_bytes)? {
         return Err(Error::http(413, "Halo Cursor 请求正文超过 4 MiB"));
     }
     let tools = if body["tool_choice"] == "none" {
@@ -634,42 +608,79 @@ pub fn forward(body: Value) -> Result<()> {
 
     let (model, catalog_max) = models::resolve_run(model_raw, &account);
     let mut max_mode = body_max || catalog_max;
+    // Requirement 8: raising the billing tier is a user decision. When the
+    // setting is off, an upstream "Max Mode required" answer is surfaced as-is
+    // instead of being retried behind the caller's back.
+    let auto_max_mode = config::auto_max_mode();
+    let mut max_mode_note: Option<String> = None;
     let mut headers = cursor_stream_headers(access)?;
     let mut out = StreamOut {
         model: model_raw,
         id: format!("chatcmpl-{}", client::uuid_v4()?),
-        started: false,
+        head_sent: false,
         created: sdk::now() / 1000,
-        text: String::new(),
-        tools_started: false,
-        usage: None,
+        conversation: ConversationState::default(),
+        usage: UsageState::default(),
     };
     let mut context = RunContext::new(messages, &tools);
-    let max_continues = config::max_stream_continues();
-    let mut last_cut_diagnostic = None;
-    let mut continues = 0_u32;
-    let mut continued_from = 0usize;
+    let mut recovery = RecoveryState::new(0);
 
     loop {
         let request_id = client::uuid_v4()?;
         headers["x-request-id"] = json!(&request_id);
         let first = context.build_run(&last, &model, &conv, max_mode, &params)?;
-        let result = run_attempt(&mut out, &headers, &request_id, &first, &context, &tools);
+        if recovery.first_body_bytes == 0 {
+            recovery.first_body_bytes = first.len();
+        }
+        let result = run_attempt(
+            &mut out,
+            AttemptRequest {
+                headers: &headers,
+                request_id: &request_id,
+                first: &first,
+                context: &context,
+                tools: &tools,
+                recovery: &recovery,
+                timeouts: &timeouts,
+            },
+        );
         match result {
-            Err(error)
+            // Requirement 8: Max Mode is never switched on behind the user's
+            // back without leaving a trace. The retry is still automatic because
+            // the upstream refuses the request otherwise, but it is recorded and
+            // only ever happens once per generation.
+            Err(mut error)
                 if !max_mode
-                    && !out.started
+                    && !out.head_sent
                     && error.code.as_deref() == Some("cursor_max_mode_required") =>
             {
+                if !auto_max_mode {
+                    error.message = format!(
+                        "{}；该请求需要 Max Mode，但“自动重试 Max Mode”未开启（设置项 autoMaxMode），未自动切换计费档位",
+                        error.message
+                    );
+                    return Err(error);
+                }
                 max_mode = true;
+                max_mode_note = Some(
+                    "本次生成已按设置自动切换为 Max Mode 重试一次（计费档位提高）".to_string(),
+                );
             }
-            Ok(AttemptEnd::Continue(usage, diagnostic)) if continues < max_continues => {
+            Ok(AttemptEnd::Continue(usage, diagnostic)) => {
                 out.record_usage(usage);
                 if diagnostic.is_some() {
-                    last_cut_diagnostic = diagnostic;
+                    recovery.last_cut = diagnostic;
                 }
-                // Visible text is preferred, but reasoning-only cuts still resume.
-                let partial = &out.text[continued_from..];
+                if !recovery.can_continue(&timeouts) {
+                    return Err(with_note(
+                        partial_stream_error(&recovery, &timeouts),
+                        max_mode_note.as_deref(),
+                    ));
+                }
+                // Requirement 4.5: only the text produced since the last
+                // checkpoint is folded back, so repeated continuations cannot
+                // duplicate the transcript quadratically.
+                let partial = out.conversation.pending().to_string();
                 if !partial.is_empty() {
                     context.push_message(json!({
                         "role": "assistant",
@@ -681,26 +692,34 @@ pub fn forward(body: Value) -> Result<()> {
                     "content": [{"type": "text", "text": CONTINUE_USER}]
                 }))?;
                 last = CONTINUE_USER.to_string();
-                continued_from = out.text.len();
-                continues += 1;
-            }
-            Ok(AttemptEnd::Done) => return Ok(()),
-            Ok(AttemptEnd::Continue(_, diagnostic)) => {
-                if diagnostic.is_some() {
-                    last_cut_diagnostic = diagnostic;
+                out.conversation.checkpoint();
+                recovery.continues += 1;
+                let next = context.build_run(&last, &model, &conv, max_mode, &params)?;
+                if !recovery.body_allows(next.len(), &timeouts) {
+                    return Err(Error::http(
+                        502,
+                        format!(
+                            "Cursor 流已输出后中断：续写会使请求体超出上限（{} 字节，首次 {} 字节）",
+                            next.len(),
+                            recovery.first_body_bytes
+                        ),
+                    )
+                    .with_code("cursor_partial_stream"));
                 }
-                let detail = last_cut_diagnostic
-                    .as_deref()
-                    .map(|value| format!("；最近断流诊断：{value}"))
-                    .unwrap_or_default();
-                return Err(Error::http(
-                    502,
-                    format!("Cursor 流已输出后中断：传输层切断且续写已用尽（{continues} 次，配置上限 {max_continues} 次{detail}）"),
-                )
-                .with_code("cursor_partial_stream"));
             }
-            Err(mut error) if out.started && error.status != Some(499) => {
-                if let Some(diagnostic) = last_cut_diagnostic.as_deref() {
+            Ok(AttemptEnd::Finished) => return Ok(()),
+            Ok(AttemptEnd::Ended(decision, usage, diagnostic)) => {
+                out.record_usage(usage);
+                if diagnostic.is_some() {
+                    recovery.last_cut = diagnostic;
+                }
+                return Err(with_note(
+                    decision_error(decision, &recovery, &timeouts),
+                    max_mode_note.as_deref(),
+                ));
+            }
+            Err(mut error) if out.head_sent && error.status != Some(499) => {
+                if let Some(diagnostic) = recovery.last_cut.as_deref() {
                     error.message = format!(
                         "Cursor 流已输出后中断：{}；此前断流诊断：{diagnostic}",
                         error.message
@@ -709,9 +728,75 @@ pub fn forward(body: Value) -> Result<()> {
                     error.message = format!("Cursor 流已输出后中断：{}", error.message);
                 }
                 error.code = Some("cursor_partial_stream".into());
-                return Err(error);
+                return Err(with_note(error, max_mode_note.as_deref()));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(with_note(error, max_mode_note.as_deref())),
+        }
+    }
+}
+
+/// Appends a one-off diagnostic note (for example the Max Mode switch) to an
+/// error so the caller can see what the plugin did on its behalf.
+fn with_note(mut error: Error, note: Option<&str>) -> Error {
+    if let Some(note) = note {
+        error.message = format!("{}；{note}", error.message);
+    }
+    error
+}
+
+fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error {
+    let detail = recovery
+        .last_cut
+        .as_deref()
+        .map(|value| format!("；最近断流诊断：{value}"))
+        .unwrap_or_default();
+    Error::http(
+        502,
+        format!(
+            "Cursor 流已输出后中断：传输层切断且续写已用尽（{} 次，配置上限 {} 次{detail}）",
+            recovery.continues, timeouts.max_continues
+        ),
+    )
+    .with_code("cursor_partial_stream")
+}
+
+/// Turns a `decide_end` verdict into the attempt outcome, keeping "continue
+/// this generation" distinct from "fail the generation". Collapsing the two is
+/// how a recoverable cut silently turns into a 502.
+fn outcome(
+    decision: EndDecision,
+    usage: Option<UsageState>,
+    diagnostic: Option<String>,
+) -> AttemptEnd {
+    match decision {
+        EndDecision::Continue => AttemptEnd::Continue(usage, diagnostic),
+        other => AttemptEnd::Ended(other, usage, diagnostic),
+    }
+}
+
+fn decision_error(decision: EndDecision, recovery: &RecoveryState, timeouts: &Timeouts) -> Error {
+    match decision {
+        EndDecision::Continue => partial_stream_error(recovery, timeouts),
+        EndDecision::Finish | EndDecision::FinishTools => {
+            Error::http(502, "Cursor 回复提前结束").with_code("cursor_stream_eof")
+        }
+        EndDecision::Fail(code) => {
+            let message = match code {
+                "cursor_tool_batch_incomplete" => "Cursor 工具调用批次未收全",
+                "cursor_empty_reply" => "Cursor 返回空回复",
+                "cursor_stream_eof" => "Cursor 回复中断（EOF，缺少结束帧）",
+                "cursor_stream_idle" => "Cursor 流长时间没有有效事件",
+                "cursor_first_output_timeout" => "Cursor 流等待首个有效输出超时",
+                "cursor_cancelled" => "Cursor 请求已取消",
+                "cursor_stream_error" => "Cursor 流读取失败",
+                _ => "Cursor 流已输出后中断",
+            };
+            let status = if code == "cursor_first_output_timeout" || code == "cursor_stream_idle" {
+                504
+            } else {
+                502
+            };
+            Error::http(status, message).with_code(code)
         }
     }
 }
@@ -737,81 +822,32 @@ fn cursor_stream_headers(access: &str) -> Result<Value> {
     Ok(headers)
 }
 
-#[derive(Default)]
-struct ToolBatch {
-    expected: u64,
-    emitted: BTreeSet<String>,
-    answered: u64,
-    writing: BTreeSet<String>,
-    started: BTreeSet<String>,
-    completed: BTreeSet<String>,
+/// Everything one RunSSE attempt needs, grouped so the call site reads as a
+/// single request rather than a positional argument soup.
+struct AttemptRequest<'a> {
+    headers: &'a Value,
+    request_id: &'a str,
+    first: &'a [u8],
+    context: &'a RunContext,
+    tools: &'a [ToolDef],
+    recovery: &'a RecoveryState,
+    timeouts: &'a Timeouts,
 }
 
-impl ToolBatch {
-    fn update(&mut self, kind: u32, id: String) {
-        if id.is_empty() {
-            return;
-        }
-        match kind {
-            2 => {
-                self.started.insert(id);
-            }
-            3 if self.writing.contains(&id)
-                && !self.started.contains(&id)
-                && !self.emitted.contains(&id) =>
-            {
-                self.completed.insert(id);
-            }
-            7 => {
-                self.writing.insert(id);
-            }
-            _ => {}
-        }
-    }
-
-    fn ready(&mut self) -> bool {
-        let count = self.emitted.len() as u64 + self.answered + self.completed.len() as u64;
-        if self.expected == 0 || count < self.expected {
-            return false;
-        }
-        if self.emitted.is_empty() {
-            *self = Self::default();
-            return false;
-        }
-        true
-    }
-
-    fn quiet_without_count(&self, elapsed: i64) -> bool {
-        self.expected == 0
-            && !self.emitted.is_empty()
-            && elapsed >= TOOL_COUNT_WAIT_MS
-            && self.writing.iter().all(|id| {
-                self.started.contains(id)
-                    || self.emitted.contains(id)
-                    || self.completed.contains(id)
-            })
-    }
-
-    fn incomplete(&self) -> bool {
-        self.expected > 0
-            && self.emitted.len() as u64 + self.answered + (self.completed.len() as u64)
-                < self.expected
-    }
-}
-
-fn run_attempt(
-    out: &mut StreamOut<'_>,
-    headers: &Value,
-    request_id: &str,
-    first: &[u8],
-    context: &RunContext,
-    tools: &[ToolDef],
-) -> Result<AttemptEnd> {
+fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<AttemptEnd> {
+    let AttemptRequest {
+        headers,
+        request_id,
+        first,
+        context,
+        tools,
+        recovery,
+        timeouts,
+    } = request;
     let open_body = proto::frame(&Pb::new().str(1, request_id).done());
     // Do not pass timeout_ms: Agent2API treats it as a hard total deadline on
     // the upstream download. Magpie's RunSSE fetch likewise has no wall-clock
-    // AbortSignal; longevity is gated by stream-idle + our own stall checks.
-    let opening_at = sdk::now();
+    // AbortSignal; longevity is gated by stream-idle plus our own stall checks.
     let mut response = http::open_raw(
         "POST",
         &format!("{}/agent.v1.AgentService/RunSSE", client::API),
@@ -823,15 +859,11 @@ fn run_attempt(
         error
     })?;
     if !(200..300).contains(&response.status) {
-        return Err(errors::http_response(
-            "RunSSE",
-            response,
-            sdk::now().saturating_add(15_000),
-        ));
+        let deadline = sdk::now().saturating_add(timeouts.connect_ms);
+        return Err(errors::http_response("RunSSE", response, deadline));
     }
 
-    bidi_append(headers, request_id, first, 0)?;
-    let mut seq = 1;
+    bidi_append(headers, request_id, first, 0, timeouts.append_timeout_ms)?;
     let mut decoder = FrameDecoder::new(
         response
             .header_values("connect-content-encoding")
@@ -839,87 +871,170 @@ fn run_attempt(
             .copied()
             .unwrap_or("identity"),
     );
-    let started_at = sdk::now();
-    let mut last_beat = started_at;
-    let mut last_activity = started_at;
-    let mut heartbeats = 0_u32;
-    let mut received_bytes = 0_u64;
+    let mut attempt = AttemptState::new(sdk::now());
+    let mut batch = ToolCallState::default();
+    let mut usage: Option<UsageState> = None;
     let mut empty_read_delay = client::EMPTY_READ_INITIAL_MS;
-    let mut turn_ended = false;
-    let mut wrote = false;
-    let mut reasoned = false;
-    let mut usage = None;
-    let mut batch = ToolBatch::default();
+    let mut tool_count_since = attempt.started_at;
 
     loop {
         let now = sdk::now();
-        let idle = now.saturating_sub(last_activity);
-        if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
-            out.finish(true, usage)?;
-            return Ok(AttemptEnd::Done);
-        }
-        if !out.started && now.saturating_sub(started_at) >= FIRST_OUTPUT_MS {
-            return Err(Error::http(504, "Cursor 流等待首个有效输出超时")
-                .with_code("cursor_first_output_timeout"));
-        }
-        if idle >= STALL_MS {
-            return Err(
-                Error::http(504, "Cursor 流长时间没有有效事件").with_code("cursor_stream_idle")
+        let idle = attempt.stream_idle(now);
+
+        // Requirement 5.2: never infer the end of a tool batch from silence.
+        // The batch is only closed once every declared call is answered.
+        let batch_ready = !decoder.has_partial_frame()
+            && (batch.ready()
+                // The upstream declared no count and every started tool is
+                // answered; treat it as a finished batch rather than waiting for
+                // a frame that will never come.
+                || (batch.settled_without_count()
+                    && now.saturating_sub(tool_count_since) >= timeouts.tool_count_wait_ms));
+        if batch_ready {
+            let decision = decide_end(
+                StreamEnd::ToolBatchReady,
+                &out.conversation,
+                &attempt,
+                &batch,
+                recovery,
+                timeouts,
             );
+            match decision {
+                EndDecision::FinishTools | EndDecision::Finish => {
+                    out.finish(true, usage.take())?;
+                    return Ok(AttemptEnd::Finished);
+                }
+                other => return Ok(outcome(other, usage.take(), None)),
+            }
         }
-        if now.saturating_sub(last_beat) >= HEARTBEAT_MS {
-            bidi_append(headers, request_id, &Pb::new().bytes(7, &[]).done(), seq)?;
-            seq += 1;
-            last_beat = sdk::now();
-            heartbeats += 1;
+
+        // Requirement 3.2: the first-output deadline is per attempt, so a
+        // continuation gets its own full window.
+        if attempt.first_output_expired(now, timeouts) {
+            let decision = decide_end(
+                StreamEnd::FirstOutputTimeout,
+                &out.conversation,
+                &attempt,
+                &batch,
+                recovery,
+                timeouts,
+            );
+            return Ok(outcome(decision, usage.take(), None));
+        }
+        if idle >= timeouts.stream_idle_ms {
+            let decision = decide_end(
+                StreamEnd::StreamIdle,
+                &out.conversation,
+                &attempt,
+                &batch,
+                recovery,
+                timeouts,
+            );
+            return Ok(outcome(decision, usage.take(), None));
+        }
+
+        // Requirement 3.3: a failed heartbeat is not a fatal stream error. It is
+        // counted, retried, and only after the configured number of consecutive
+        // failures does it become one. The counter resets on success.
+        if now.saturating_sub(attempt.last_beat) >= timeouts.heartbeat_ms {
+            match bidi_append(
+                headers,
+                request_id,
+                &Pb::new().bytes(7, &[]).done(),
+                attempt.seq,
+                timeouts.append_timeout_ms,
+            ) {
+                Ok(()) => {
+                    attempt.seq += 1;
+                    attempt.last_beat = sdk::now();
+                    attempt.heartbeats += 1;
+                    attempt.heartbeat_failures = 0;
+                }
+                Err(error) => {
+                    attempt.heartbeat_failures += 1;
+                    attempt.last_beat = sdk::now();
+                    if attempt.heartbeat_failures > timeouts.heartbeat_retries {
+                        return Ok(AttemptEnd::Ended(
+                            EndDecision::Fail("cursor_stream_error"),
+                            usage.take(),
+                            Some(format!(
+                                "{}；{} 次连续上行心跳失败",
+                                error.message, attempt.heartbeat_failures
+                            )),
+                        ));
+                    }
+                }
+            }
         }
 
         let cut_diagnostic = || {
             let failed_at = sdk::now();
-            let elapsed = failed_at.saturating_sub(opening_at);
-            let idle = failed_at.saturating_sub(last_activity);
-            let beat_gap = failed_at.saturating_sub(last_beat);
-            let turn = if turn_ended {
+            let elapsed = failed_at.saturating_sub(attempt.started_at);
+            let idle = failed_at.saturating_sub(attempt.last_activity);
+            let beat_gap = failed_at.saturating_sub(attempt.last_beat);
+            let turn = if attempt.turn_ended {
                 "已收到回合结束"
             } else {
                 "未收到回合结束"
             };
-            format!("request_id={request_id}，总 {elapsed} ms，空闲 {idle} ms，已收 {received_bytes} 字节，{heartbeats} 次上行心跳，距上次上行确认 {beat_gap} ms，{turn}")
+            format!(
+                "request_id={request_id}，总 {elapsed} ms，空闲 {idle} ms，已收 {bytes} 字节，{beats} 次上行心跳，距上次上行确认 {beat_gap} ms，{turn}",
+                bytes = attempt.received_bytes,
+                beats = attempt.heartbeats
+            )
         };
+
         let chunk = match response.read() {
             Ok(chunk) => chunk,
             Err(mut error) => {
+                let host_idle = error.code.as_deref() == Some("timeout")
+                    && error.message.contains("脚本上游响应空闲超时");
                 error.message = format!(
                     "Cursor RunSSE 读取失败（{}）：{}",
                     cut_diagnostic(),
                     error.message
                 );
-                if out.started
-                    && !out.tools_started
-                    && error.status != Some(499)
-                    && is_resumable_transport_cut(&error)
-                {
-                    return Ok(AttemptEnd::Continue(usage, Some(error.message)));
-                }
-                return Err(error);
+                // Requirement 3.5: distinguish the host's own idle timeout and a
+                // resumable transport cut from a genuine transport error.
+                let end = if error.status == Some(499) {
+                    StreamEnd::Cancelled
+                } else if host_idle {
+                    StreamEnd::HostIdleTimeout
+                } else if is_resumable_transport_cut(&error) {
+                    StreamEnd::TransportCut
+                } else {
+                    StreamEnd::TransportError
+                };
+                let decision = decide_end(
+                    end,
+                    &out.conversation,
+                    &attempt,
+                    &batch,
+                    recovery,
+                    timeouts,
+                );
+                return Ok(outcome(decision, usage.take(), Some(error.message)));
             }
         };
         let Some(chunk) = chunk else {
             let partial_frame = decoder.has_partial_frame();
             let diagnostic = format!("Cursor RunSSE EOF 诊断（{}）", cut_diagnostic());
-            if !partial_frame && !turn_ended && (wrote || reasoned) && !out.tools_started {
-                return Ok(AttemptEnd::Continue(usage, Some(diagnostic)));
-            }
-            let detail = if partial_frame {
-                "Connect 帧未收全"
+            let end = if partial_frame {
+                StreamEnd::EofPartialFrame
+            } else if attempt.turn_ended {
+                StreamEnd::TurnEndedNoFrame
             } else {
-                "缺少结束帧"
+                StreamEnd::EofCompleteFrames
             };
-            return Err(Error::http(
-                502,
-                format!("Cursor 回复中断（EOF，{detail}）：{diagnostic}"),
-            )
-            .with_code("cursor_stream_eof"));
+            let decision = decide_end(
+                end,
+                &out.conversation,
+                &attempt,
+                &batch,
+                recovery,
+                timeouts,
+            );
+            return Ok(outcome(decision, usage.take(), Some(diagnostic)));
         };
         if chunk.is_empty() {
             // Empty reads do not replenish the host fuel window. Keep first-byte
@@ -929,7 +1044,7 @@ fn run_attempt(
             continue;
         }
         empty_read_delay = client::EMPTY_READ_INITIAL_MS;
-        received_bytes += chunk.len() as u64;
+        attempt.received_bytes += chunk.len() as u64;
 
         let frames = decoder
             .push(&chunk)
@@ -941,22 +1056,31 @@ fn run_attempt(
                     return Err(Error::http(502, "Cursor Connect 结束帧后仍有数据"));
                 }
                 errors::connect_end(&frame.data)?;
-                if batch.incomplete() {
-                    return Err(Error::http(502, "Cursor 工具调用批次未收全")
-                        .with_code("cursor_tool_batch_incomplete"));
+                let decision = decide_end(
+                    StreamEnd::EndFrame,
+                    &out.conversation,
+                    &attempt,
+                    &batch,
+                    recovery,
+                    timeouts,
+                );
+                match decision {
+                    EndDecision::Finish => {
+                        out.finish(false, usage.take())?;
+                        return Ok(AttemptEnd::Finished);
+                    }
+                    EndDecision::FinishTools => {
+                        out.finish(true, usage.take())?;
+                        return Ok(AttemptEnd::Finished);
+                    }
+                    other => return Ok(outcome(other, usage.take(), None)),
                 }
-                if !wrote && batch.emitted.is_empty() {
-                    return Err(
-                        Error::http(502, "Cursor 返回空回复").with_code("cursor_empty_reply")
-                    );
-                }
-                out.finish(!batch.emitted.is_empty(), usage)?;
-                return Ok(AttemptEnd::Done);
             }
 
             let messages = proto::checked_fields_502(&frame.data)?;
             if !is_heartbeat(&messages) {
-                last_activity = sdk::now();
+                attempt.last_activity = sdk::now();
+                tool_count_since = attempt.last_activity;
             }
             for message in messages {
                 match message.num {
@@ -967,8 +1091,11 @@ fn run_attempt(
                                 1 | 4 => {
                                     let text = proto::pb_str(&fields, 1);
                                     if !text.is_empty() {
-                                        wrote |= update.num == 1;
-                                        reasoned |= update.num == 4;
+                                        if update.num == 1 {
+                                            attempt.wrote = true;
+                                        } else {
+                                            attempt.reasoned = true;
+                                        }
                                         out.delta(if update.num == 1 {
                                             json!({"content":text})
                                         } else {
@@ -981,16 +1108,12 @@ fn run_attempt(
                                     proto::pb_str(&fields, 1).replace('\n', "__"),
                                 ),
                                 14 => {
-                                    turn_ended = true;
-                                    usage
-                                        .get_or_insert_with(TokenUsage::default)
-                                        .update(&fields, 0);
+                                    attempt.turn_ended = true;
+                                    usage.get_or_insert_with(UsageState::default).update(&fields, 0);
                                 }
                                 27 => batch.expected = proto::pb_num(&fields, 1),
                                 31 if fields.iter().any(|f| (2..=6).contains(&f.num)) => {
-                                    usage
-                                        .get_or_insert_with(TokenUsage::default)
-                                        .update(&fields, 1);
+                                    usage.get_or_insert_with(UsageState::default).update(&fields, 1);
                                 }
                                 _ => {}
                             }
@@ -998,9 +1121,17 @@ fn run_attempt(
                     }
                     2 => {
                         let exec = proto::checked_fields_502(&message.data)?;
-                        if let Some(call) =
-                            handle_exec(&exec, tools, &mut seq, headers, request_id)?
-                        {
+                        // Requirement 4.4: record that the upstream entered tool
+                        // semantics before we know whether the call is answerable.
+                        batch.observed = true;
+                        if let Some(call) = handle_exec(
+                            &exec,
+                            tools,
+                            &mut attempt.seq,
+                            headers,
+                            request_id,
+                            timeouts.append_timeout_ms,
+                        )? {
                             let index = batch.emitted.len();
                             let id = call["id"].as_str().unwrap_or_default().to_string();
                             if batch.emitted.insert(id) {
@@ -1015,30 +1146,30 @@ fn run_attempt(
                             batch.answered += 1;
                         }
                     }
-                    4 => handle_kv(&message.data, context, &mut seq, headers, request_id)?,
+                    4 => handle_kv(
+                        &message.data,
+                        context,
+                        &mut attempt.seq,
+                        headers,
+                        request_id,
+                        timeouts.append_timeout_ms,
+                    )?,
                     _ => {}
                 }
-                // A batch answered inside the plugin clears its count before the next step.
                 if batch.emitted.is_empty() {
                     batch.ready();
                 }
             }
         }
-        if !decoder.has_partial_frame() && batch.ready() {
-            // Cursor waits for tool results once the declared batch has arrived.
-            // The caller supplies results in a new request.
-            out.finish(true, usage)?;
-            return Ok(AttemptEnd::Done);
-        }
     }
 }
-
 fn handle_kv(
     data: &[u8],
     context: &RunContext,
     seq: &mut u64,
     headers: &Value,
     request_id: &str,
+    append_timeout_ms: u64,
 ) -> Result<()> {
     let kv = proto::checked_fields_502(data)?;
     let id = proto::pb_num(&kv, 1);
@@ -1062,13 +1193,13 @@ fn handle_kv(
             let msg = Pb::new()
                 .nested(3, Pb::new().varint(1, id).bytes(2, &res))
                 .done();
-            bidi_append(headers, request_id, &msg, *seq)?;
+            bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
             *seq += 1;
         } else if k.num == 3 {
             let msg = Pb::new()
                 .nested(3, Pb::new().varint(1, id).bytes(3, &[]))
                 .done();
-            bidi_append(headers, request_id, &msg, *seq)?;
+            bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
             *seq += 1;
         }
     }
@@ -1081,6 +1212,7 @@ fn handle_exec(
     seq: &mut u64,
     headers: &Value,
     request_id: &str,
+    append_timeout_ms: u64,
 ) -> Result<Option<Value>> {
     let id = proto::pb_num(es, 1);
     let exec_id = proto::pb_str(es, 15);
@@ -1089,7 +1221,7 @@ fn handle_exec(
         let msg = Pb::new()
             .nested(5, Pb::new().nested(1, Pb::new().varint(1, id)))
             .done();
-        bidi_append(headers, request_id, &msg, *seq)?;
+        bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
         *seq += 1;
         Ok(())
     };
@@ -1101,7 +1233,7 @@ fn handle_exec(
                 Pb::new().nested(2, Pb::new().varint(1, id).str(2, "not available")),
             )
             .done();
-        bidi_append(headers, request_id, &msg, *seq)?;
+        bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
         *seq += 1;
         close_exec(seq)?;
         Ok(None)
@@ -1181,7 +1313,7 @@ fn handle_exec(
                 let msg = Pb::new()
                     .nested(2, Pb::new().varint(1, id).str(15, &exec_id).bytes(36, &res))
                     .done();
-                bidi_append(headers, request_id, &msg, *seq)?;
+                bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
                 close_exec(seq)?;
                 return Ok(None);
@@ -1193,7 +1325,7 @@ fn handle_exec(
                 let msg = Pb::new()
                     .nested(2, Pb::new().varint(1, id).str(15, &exec_id).bytes(10, &res))
                     .done();
-                bidi_append(headers, request_id, &msg, *seq)?;
+                bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
                 close_exec(seq)?;
                 return Ok(None);
@@ -1202,4 +1334,48 @@ fn handle_exec(
         }
     }
     unavailable(seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_accepts_objects_and_empty_input() {
+        assert_eq!(parse_args(r#"{"a":1}"#).unwrap(), json!({"a": 1}));
+        assert_eq!(parse_args("   ").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn parse_args_rejects_malformed_json_instead_of_inventing_an_object() {
+        // Requirement 5.3: a truncated or invalid argument blob must not be
+        // silently turned into {}.
+        let error = parse_args(r#"{"a":"#).unwrap_err();
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.code.as_deref(), Some("cursor_invalid_tool_args"));
+    }
+
+    #[test]
+    fn timeouts_keep_the_six_deadlines_independent() {
+        let t = timeouts();
+        assert!(t.first_output_ms > 0);
+        assert!(t.stream_idle_ms > t.heartbeat_ms);
+        assert!(t.connect_ms < t.first_output_ms);
+        // Requirement 4.2: the default continuation budget is 2, not 32.
+        assert_eq!(Timeouts::production().max_continues, 2);
+    }
+
+    #[test]
+    fn a_continuable_verdict_is_never_turned_into_a_failure() {
+        // Requirement 3.5 / 4: "continue this generation" and "fail this
+        // generation" must stay distinct, or a recoverable cut becomes a 502.
+        match outcome(EndDecision::Continue, None, None) {
+            AttemptEnd::Continue(..) => {}
+            _ => panic!("Continue must map to AttemptEnd::Continue"),
+        }
+        match outcome(EndDecision::Fail("cursor_stream_idle"), None, None) {
+            AttemptEnd::Ended(EndDecision::Fail("cursor_stream_idle"), ..) => {}
+            _ => panic!("Fail must map to AttemptEnd::Ended"),
+        }
+    }
 }

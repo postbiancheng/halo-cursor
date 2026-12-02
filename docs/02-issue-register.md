@@ -6,30 +6,35 @@
 ## 一、流式状态与超时（需求 3.1–3.5）
 
 ### P0-01 `StreamOut.started` 跨 attempt 共享，续写后首包超时失效
+**状态**：`FIXED`（阶段二）。首包计时下沉到 `stream::AttemptState::first_output_expired`，每次 `run_attempt` 新建 `AttemptState`；`StreamOut.started` 改名 `head_sent` 且不再参与任何超时判定。测试：`stream::tests::first_output_deadline_is_attempt_scoped`。
 - **证据**：`src/chat.rs:471`（`started` 字段）、`src/chat.rs:861`（`if !out.started && now - started_at >= FIRST_OUTPUT_MS`）
 - **问题**：`started` 在整个 `forward` 生命周期内只置真一次，一旦首包到达，后续每个续写 attempt 都不再享有首包超时保护。若上游在续写阶段不发任何事件也不断连，只能等到 `STALL_MS`（90 s）才报错，而 `FIRST_OUTPUT_MS` 是 60 s —— 首包超时实际上只对第一次尝试生效。
 - **需求条款**：3.2「首包超时必须每次上游请求独立判断」
 - **修法**：把首包计时下沉到 `AttemptState`，每次 `run_attempt` 重置。
 
 ### P0-02 心跳失败直接終止整个 attempt
+**状态**：`FIXED`（阶段二）。心跳成功才推进 `seq` 并清零失败计数；失败仅累加，连续超过 `timeouts.heartbeat_retries`（默认 1）才判流死，且错误消息记录失败次数。
 - **证据**：`src/chat.rs:870-875`，`bidi_append(...)?` 使用 `?` 直接向上传播
 - **问题**：心跳只是一个保活信号，与业务数据无关。一旦心跳请求因瞬时网络抖动失败，`run_attempt` 直接返回 `Err`，整个 attempt 作废。按源码语义，此时若已输出内容，`forward` 会尝试续接；但未输出时就直接报错。心跳失败不应与业务失败等价。
 - **需求条款**：3.3「心跳独立记账、失败分类」
 - **修法**：心跳失败计数 + 分类，连续 N 次失败才判定流死，且优先尝试一次重发。
 
 ### P1-03 六类超时未分离
+**状态**：`FIXED`（阶段二）。新建 `stream::Timeouts`，含 connect/first_output/stream_idle/heartbeat/tool_count_wait/append/recovery_budget 七项，建连超时不再是魔法数字。测试：`chat::tests::timeouts_keep_the_six_deadlines_independent`。
 - **证据**：`src/chat.rs:14-19`（`HEARTBEAT_MS` / `FIRST_OUTPUT_MS` / `STALL_MS` / `TOOL_COUNT_WAIT_MS` / `APPEND_TIMEOUT_MS`），`src/chat.rs:829` 硬编码 15 s
 - **问题**：目前存在心跳间隔、首包、流空闲、append、建连（硬编码 15000）五个参数，但缺少“恢复超时”与“总体预算”两个维度，且建连超时以魔法数字写在调用处。没有任何地方可以回答“这个请求总共花了多久、花在哪个阶段”。
 - **需求条款**：3.4「六类超时分离，不得把总体预算当 RunSSE 下载超时」
 - **修法**：统一收拢为 `Timeouts` 结构体，建连超时提为具名常量。
 
 ### P1-04 流结束原因未分类
+**状态**：`FIXED`（阶段二）。新增 `stream::StreamEnd` 十二个变体与唯一决策函数 `decide_end`；结束帧、EOF、读错误、首包超时、流空闲、工具批就绪全部走同一函数。
 - **证据**：`src/chat.rs:907-923`（EOF 分支）、`src/chat.rs:939-955`（结束帧分支）、`src/chat.rs:889-906`（读错误分支）
 - **问题**：三类结束原因（正常结束帧 / EOF / 读错误）各自写一段判定逻辑，“是否可续接”这个决策分散在三处，且 EOF 分支与错误分支的续接条件不一致：错误分支要求 `out.started && !out.tools_started`，EOF 分支要求 `!partial_frame && !turn_ended && (wrote || reasoned) && !out.tools_started`，多了 `wrote || reasoned` 但没有要求 `out.started`。
 - **需求条款**：3.5「区分结束帧 / 完整帧 EOF / 不完整帧 EOF / TLS / HTTP / 空闲超时 / 工具批结束 / 用户取消」
 - **修法**：引入 `StreamEnd` 枚举，把所有终止路径归一到一处决策。
 
 ### P1-05 无法区分正常 EOF 与异常 EOF 的“可重试性”
+**状态**：`FIXED`（阶段二）。`can_recover` 综合 `tools_started`、`batch.touched()`、`attempt.wrote`、`recovery.can_continue`；仅推理的断流默认不续接。测试：`stream::tests::reasoning_only_cut_is_not_continued_by_default`。
 - **证据**：`src/chat.rs:910` 仅凭 `(wrote || reasoned)` 判断可续接
 - **问题**：只要曾经输出过文本或推理就尝试续接，不看上游是否已发出回合结束事件、也不看是否有未完成的工具批。
 - **需求条款**：3.5
@@ -38,12 +43,14 @@
 ## 二、生成级续接（需求 4.1–4.6）
 
 ### P0-06 续接上限默认 32、最大 256，远超安全区
+**状态**：`FIXED`（阶段二）。`DEFAULT_MAX_STREAM_CONTINUES = 2`，新增 `MAX_STREAM_CONTINUES_LIMIT = 5`，schema `maximum` 同步为 5，读取时超限回退默认值。
 - **证据**：`src/config.rs:8`（`DEFAULT_MAX_STREAM_CONTINUES: u32 = 32`）、`src/config.rs:10-64`（schema `maximum: 256`）、`src/config.rs:66-77`
 - **问题**：需求建议默认 2、上限 5。当前默认值意味着一次异常可能向上游发起 33 个完整 generation 请求，既放大成本也可能触发上游限流，形成“越限流越重试”的正反馈。
 - **需求条款**：4.2
 - **修法**：默认改 2，schema 上限改 5；保留用户可调，但不得突破 5。
 
 ### P0-07 工具调用后仍可续接
+**状态**：`FIXED`（阶段二）。`ToolCallState` 新增 `observed`，任何 exec 消息（含被拒绝的）都置位；`can_recover` 改用 `batch.touched()`。测试：`stream::tests::a_refused_tool_call_also_blocks_continuation`。
 - **证据**：`src/chat.rs:897-903` 与 `src/chat.rs:910` 均以 `!out.tools_started` 作为续接前提
 - **问题**：当前确实限制了“工具调用后不续接”，但 `tools_started` 是在 `StreamOut::delta` 里由 `delta.get("tool_calls").is_some()` 置位（`src/chat.rs:489-491`），而工具调用只在 `batch.emitted.insert(id)` 成功时才发 delta（`src/chat.rs:1006-1013`）。若上游发了 exec 但插件因 `unavailable` 拒绝，`tools_started` 保持 false，此时断流仍会续接 —— 但上游已进入工具语义，续接会得到语义错乱的新 generation。
 - **需求条款**：4.4「工具调用后默认禁止续接」
@@ -119,6 +126,7 @@ if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
 - **修法**：目录命中失败时保留原行为以保证兼容，但在响应中加入可观测标记（受限于无日志通道，至少写入错误 message 或诊断字段）；具体方案见阶段四实施记录。
 
 ### P0-17 Max Mode 静默自动开启
+**状态**：`FIXED`（阶段二）。新增设置项 `autoMaxMode`（默认关闭）；关闭时把“需要 Max Mode”原样上抛并说明未切换；开启时只切换一次并在错误消息中注明计费档位提高。
 - **证据**：`src/chat.rs:659-665`
 ```rust
 Err(error) if !max_mode && !out.started
@@ -162,6 +170,7 @@ Err(error) if !max_mode && !out.started
 ## 八、工程与测试（需求 13.x、15.x、16.x）
 
 ### P0-22 `chat.rs` 与 `proto.rs` 零单测
+**状态**：`PARTIAL`（阶段二）。`chat.rs` 已有 4 个单测、`stream.rs` 14 个；`proto.rs` 仍为零，留待阶段六补帧解码测试。
 - **证据**：两文件均无 `#[cfg(test)]`
 - **问题**：最复杂的两个模块完全没有回归保护。上文列出的 P0-01、P0-02、P0-10、P0-11 全在这两个文件里，改了无法验证。
 - **需求条款**：15.1
