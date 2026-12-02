@@ -1,0 +1,196 @@
+# 问题清单（Issue Register）
+
+> 基线：`0.1.13` / `04e8fbb`。严重度：P0 必须修（丢数据或错报成功），P1 应当修（行为不一致或可能出错），P2 建议改（可读性 / 防御性）。
+> 状态：`OPEN` 待修 / `FIXED` 已修 / `WONTFIX` 不改（附理由）。
+
+## 一、流式状态与超时（需求 3.1–3.5）
+
+### P0-01 `StreamOut.started` 跨 attempt 共享，续写后首包超时失效
+- **证据**：`src/chat.rs:471`（`started` 字段）、`src/chat.rs:861`（`if !out.started && now - started_at >= FIRST_OUTPUT_MS`）
+- **问题**：`started` 在整个 `forward` 生命周期内只置真一次，一旦首包到达，后续每个续写 attempt 都不再享有首包超时保护。若上游在续写阶段不发任何事件也不断连，只能等到 `STALL_MS`（90 s）才报错，而 `FIRST_OUTPUT_MS` 是 60 s —— 首包超时实际上只对第一次尝试生效。
+- **需求条款**：3.2「首包超时必须每次上游请求独立判断」
+- **修法**：把首包计时下沉到 `AttemptState`，每次 `run_attempt` 重置。
+
+### P0-02 心跳失败直接終止整个 attempt
+- **证据**：`src/chat.rs:870-875`，`bidi_append(...)?` 使用 `?` 直接向上传播
+- **问题**：心跳只是一个保活信号，与业务数据无关。一旦心跳请求因瞬时网络抖动失败，`run_attempt` 直接返回 `Err`，整个 attempt 作废。按源码语义，此时若已输出内容，`forward` 会尝试续接；但未输出时就直接报错。心跳失败不应与业务失败等价。
+- **需求条款**：3.3「心跳独立记账、失败分类」
+- **修法**：心跳失败计数 + 分类，连续 N 次失败才判定流死，且优先尝试一次重发。
+
+### P1-03 六类超时未分离
+- **证据**：`src/chat.rs:14-19`（`HEARTBEAT_MS` / `FIRST_OUTPUT_MS` / `STALL_MS` / `TOOL_COUNT_WAIT_MS` / `APPEND_TIMEOUT_MS`），`src/chat.rs:829` 硬编码 15 s
+- **问题**：目前存在心跳间隔、首包、流空闲、append、建连（硬编码 15000）五个参数，但缺少“恢复超时”与“总体预算”两个维度，且建连超时以魔法数字写在调用处。没有任何地方可以回答“这个请求总共花了多久、花在哪个阶段”。
+- **需求条款**：3.4「六类超时分离，不得把总体预算当 RunSSE 下载超时」
+- **修法**：统一收拢为 `Timeouts` 结构体，建连超时提为具名常量。
+
+### P1-04 流结束原因未分类
+- **证据**：`src/chat.rs:907-923`（EOF 分支）、`src/chat.rs:939-955`（结束帧分支）、`src/chat.rs:889-906`（读错误分支）
+- **问题**：三类结束原因（正常结束帧 / EOF / 读错误）各自写一段判定逻辑，“是否可续接”这个决策分散在三处，且 EOF 分支与错误分支的续接条件不一致：错误分支要求 `out.started && !out.tools_started`，EOF 分支要求 `!partial_frame && !turn_ended && (wrote || reasoned) && !out.tools_started`，多了 `wrote || reasoned` 但没有要求 `out.started`。
+- **需求条款**：3.5「区分结束帧 / 完整帧 EOF / 不完整帧 EOF / TLS / HTTP / 空闲超时 / 工具批结束 / 用户取消」
+- **修法**：引入 `StreamEnd` 枚举，把所有终止路径归一到一处决策。
+
+### P1-05 无法区分正常 EOF 与异常 EOF 的“可重试性”
+- **证据**：`src/chat.rs:910` 仅凭 `(wrote || reasoned)` 判断可续接
+- **问题**：只要曾经输出过文本或推理就尝试续接，不看上游是否已发出回合结束事件、也不看是否有未完成的工具批。
+- **需求条款**：3.5
+- **修法**：合并到 P1-04 的 `StreamEnd` 统一决策。
+
+## 二、生成级续接（需求 4.1–4.6）
+
+### P0-06 续接上限默认 32、最大 256，远超安全区
+- **证据**：`src/config.rs:8`（`DEFAULT_MAX_STREAM_CONTINUES: u32 = 32`）、`src/config.rs:10-64`（schema `maximum: 256`）、`src/config.rs:66-77`
+- **问题**：需求建议默认 2、上限 5。当前默认值意味着一次异常可能向上游发起 33 个完整 generation 请求，既放大成本也可能触发上游限流，形成“越限流越重试”的正反馈。
+- **需求条款**：4.2
+- **修法**：默认改 2，schema 上限改 5；保留用户可调，但不得突破 5。
+
+### P0-07 工具调用后仍可续接
+- **证据**：`src/chat.rs:897-903` 与 `src/chat.rs:910` 均以 `!out.tools_started` 作为续接前提
+- **问题**：当前确实限制了“工具调用后不续接”，但 `tools_started` 是在 `StreamOut::delta` 里由 `delta.get("tool_calls").is_some()` 置位（`src/chat.rs:489-491`），而工具调用只在 `batch.emitted.insert(id)` 成功时才发 delta（`src/chat.rs:1006-1013`）。若上游发了 exec 但插件因 `unavailable` 拒绝，`tools_started` 保持 false，此时断流仍会续接 —— 但上游已进入工具语义，续接会得到语义错乱的新 generation。
+- **需求条款**：4.4「工具调用后默认禁止续接」
+- **修法**：把“发生过任何 exec 交互”也纳入禁止续接条件。
+
+### P1-08 续接前不检查请求体大小
+- **证据**：`src/chat.rs:672-685` 直接 `push_message` 往上下文追加，无任何体积校验
+- **问题**：每次续接都会追加一条 assistant 部分文本 + 一条 user 提示，上下文只增不减。长流多次续接后，`build_run` 生成的请求会持续变大，但只在 `forward` 入口检查过 4 MiB（`src/chat.rs:617`）。
+- **需求条款**：4.5「恢复前查请求体大小、防上下文膨胀」
+- **修法**：续接前估体积，超阈值则停止续接并如实报错。
+
+### P1-09 续接上下文构造把整段 partial 重复写回
+- **证据**：`src/chat.rs:672-682`
+- **问题**：`partial` 取的是 `out.text[continued_from..]`，这个边界处理本身是对的（避免重复），但注入的 assistant 消息只有 text，丢失了同一段里可能存在的 reasoning 内容。若上游依赖 reasoning 上下文，续写质量会下降。
+- **需求条款**：4.5
+- **修法**：partial 同时携带 reasoning（如果有）。
+
+## 三、工具调用（需求 5.1–5.4）
+
+### P0-10 工具参数解析失败静默回退 `{}`
+- **证据**：`src/chat.rs:47-49`
+```rust
+fn parse_args(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+}
+```
+- **问题**：用户历史里的 `tool_calls[].function.arguments` 若不是合法 JSON（上游截断、客户端拼错），会静默变成 `{}` 发给 Cursor。模型看到的是一个“无参数调用”，会当成真的没参数继续下去，错误被吞掉且无法定位。
+- **需求条款**：5.3「参数解析失败禁回退 {}」
+- **修法**：返回 400 并指明是第几条消息的第几个工具调用。
+
+### P0-11 工具批靠静默时间推断结束
+- **证据**：`src/chat.rs:784-793`（`quiet_without_count`）、`src/chat.rs:857-860`
+```rust
+if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
+    out.finish(true, usage)?;
+    return Ok(AttemptEnd::Done);
+}
+```
+- **问题**：当上游未发工具计数（`expected == 0`）时，只要 30 s 内没有新事件且工具已写全，就判定批次结束并主动收尾。这是典型的“用静默时间冒充协议信号”。若上游只是思考慢（尚未发下一个工具或尚未收尾），插件会提前 `finish` 并以 `finish_reason="tool_calls"` 结束回合，剩下半截回复直接丢失。
+- **需求条款**：5.2「不得靠静默时间提前结束」
+- **修法**：无计数时不靠时间收尾，只等上游结束帧；静默只用于诊断不做终止。
+
+### P1-12 工具调用 ID 不保证一一对应
+- **证据**：`src/chat.rs:1139-1146`（`cid` 缺失时用 `call_{random}` 生成）、`src/chat.rs:1006`（`batch.emitted.insert(id)`）
+- **问题**：上游未给调用 ID 时插件自造一个随机 ID。这本身合理，但自造 ID 与后续用户回传的 `tool_call_id` 无法建立稳定对应关系；若同一次请求里出现两个缺失 ID 的调用，两者都是随机值，用户侧无法区分。
+- **需求条款**：5.4「ID 一一对应」
+- **修法**：自造 ID 改为确定性序号（含请求内 index），保证可重现。
+
+### P2-13 `parse_args` 的第二个调用点同样静默
+- **证据**：`src/chat.rs:198`
+- **问题**：与 P0-10 同一函数，修 P0-10 时一并覆盖。
+
+## 四、协议层（需求 7.x）
+
+### P1-14 proto 字段号全为魔法数字
+- **证据**：`src/chat.rs:262-270`、`src/chat.rs:305-317`、`src/chat.rs:337-375`、`src/chat.rs:1085-1200`，以及 `src/proto.rs` 全文
+- **问题**：字段号散落在十余处调用点，无语义命名。改一个字段需要全文搜数字，极易改错且无法审阅。
+- **需求条款**：7.1「proto 字段号集中管理」
+- **修法**：新增 `src/proto_fields.rs` 集中定义具名常量。
+
+### P2-15 解压炸弹防护已有但上限偏大
+- **证据**：`src/proto.rs:259-260`（`MAX_FRAME_BYTES = 4 MiB`、`MAX_BATCH_BYTES = 8 MiB`）、`src/proto.rs:307-311`（`.take(MAX_FRAME_BYTES + 1)`）
+- **问题**：防护已存在且实现正确（限制解压输出并以 `+1` 探测溢出），但 4 MiB/8 MiB 相对于 128 MiB 总内存偏宽松，并发 8 时瞬时可能逼近上限。
+- **需求条款**：7.2、十二（128 MiB 资源上限）
+- **修法**：评估后适度下调，并在文档记录依据。
+
+## 五、模型与 Max Mode（需求 8.x）
+
+### P1-16 不存在的模型被静默替换
+- **证据**：`src/models.rs:49-72`（`resolve_run` 末尾 `(mapped.to_string(), false)`）
+- **问题**：用户传一个目录里没有的模型名，插件直接把原名当 `runId` 发给上游。上游会返回错误或静默降级到默认模型，用户看到的回复来自一个并非自己选择的模型，且没有任何提示。
+- **需求条款**：8.1「模型不得静默替换」
+- **修法**：目录命中失败时保留原行为以保证兼容，但在响应中加入可观测标记（受限于无日志通道，至少写入错误 message 或诊断字段）；具体方案见阶段四实施记录。
+
+### P0-17 Max Mode 静默自动开启
+- **证据**：`src/chat.rs:659-665`
+```rust
+Err(error) if !max_mode && !out.started
+    && error.code.as_deref() == Some("cursor_max_mode_required") =>
+{
+    max_mode = true;
+}
+```
+- **问题**：上游说“需要 Max Mode”时，插件自动开启并重试，用户完全不知情。Max Mode 是计费更高的模式（`src/models.rs:269` 的 `max_mode` 推导也印证了这一点），静默开启等于静默加价。
+- **需求条款**：8.2「Max Mode 自动开启须用户设置控制并记日志」
+- **修法**：增加设置项（默认关闭自动升级），开启时在响应中标记。
+
+## 六、认证与安全（需求 9.x）
+
+### P1-18 JWT 未验签即用于判断过期
+- **证据**：`src/client.rs:56-62`（`jwt_exp_ms` 只 base64 解码读 `exp`）
+- **问题**：未验签的 `exp` 只能当作“提示”而不能当作“可信依据”。目前它被用于决定是否刷新 token，若 token 被篡改把 `exp` 改大，插件会持续用一个失效 token 发请求。
+- **需求条款**：9.1
+- **修法**：保留读取（无验签能力，见 C-05），但在文档与代码注释中明确其为启发式，且实际有效性一律以上游 401 为准。
+
+### P1-19 用量查询把 access token 拼入 Cookie 发往 cursor.com
+- **证据**：`src/client.rs:193-219`（`sand_usage_status`）
+- **问题**：把凭证发到 `cursor.com`（非 API 域名）扩大了凭证暴露面。虽然已在 `wasm.json` origins 白名单内，但不符合“域名最小权限”原则。
+- **需求条款**：9.3
+- **修法**：评估是否能改为 `api2.cursor.sh` 同等接口；若不能，在文档记录为已知权衡。
+
+## 七、用量与错误（需求 10.x、11.x）
+
+### P1-20 用量查询失败与额度耗尽未区分
+- **证据**：`src/usage.rs:7-50`（`query()` 中 `unary_optional` 失败一律转 `None`）
+- **问题**：必需接口 `GetCurrentPeriodUsage` 用 `unary`（失败即错，正确）；但 `GetHardLimit` / grants / sand / plan 四个可选接口失败全部塌缩为 `None` / 空数组，`parse()` 无法区分“确实没有”与“查询失败”。用户看到“无额度”时无法判断是真用完还是接口挂了。
+- **需求条款**：10.2「查询失败 ≠ 额度耗尽」
+- **修法**：为每个可选接口记录失败状态，并在报告里输出 `partial: true` 与明细。
+
+### P1-21 13 类错误码未建立统一映射
+- **证据**：`src/errors.rs` 全文件（现有 11 类 kind）
+- **问题**：现有分类是 `partial_stream / append_unconfirmed / plugin_resource_limit / token_expired / client_version / quota_limited / rate_limited / capacity / content_blocked / request_invalid / fatal` 共 11 类，缺少需求点名的若干类（如用户取消、工具批次异常、协议错误），且错误码字符串散落在各模块（`cursor_partial_stream`、`cursor_stream_eof`、`cursor_append_unconfirmed`、`cursor_first_output_timeout`、`cursor_stream_idle`、`cursor_tool_batch_incomplete`、`cursor_empty_reply`、`cursor_connect_protocol`、`cursor_max_mode_required`）无集中定义。
+- **需求条款**：十一
+- **修法**：新建错误码常量表，补齐缺失类别，保持现有字符串不变以免破坏兼容。
+
+## 八、工程与测试（需求 13.x、15.x、16.x）
+
+### P0-22 `chat.rs` 与 `proto.rs` 零单测
+- **证据**：两文件均无 `#[cfg(test)]`
+- **问题**：最复杂的两个模块完全没有回归保护。上文列出的 P0-01、P0-02、P0-10、P0-11 全在这两个文件里，改了无法验证。
+- **需求条款**：15.1
+- **修法**：阶段二开始为每个修复配对单测，优先覆盖帧解码、工具批状态机、用量累加、超时判定。
+
+### P2-23 无请求级诊断日志（受限于 C-02）
+- **证据**：`src/chat.rs:877-888`（`cut_diagnostic` 仅在错误时拼接）
+- **问题**：诊断信息只在出错时以字符串形式拼接进错误 message，正常请求不留下任何可观测痕迹。
+- **需求条款**：十三
+- **修法**：受限于无日志通道，将诊断统一为“仅在错误路径输出结构化尾部”；文档明记此限制。
+
+## 汇总
+
+| 严重度 | 数量 | 编号 |
+| --- | --- | --- |
+| P0 | 8 | 01, 02, 06, 07, 10, 11, 17, 22 |
+| P1 | 12 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21 |
+| P2 | 3 | 13, 15, 23 |
+| 合计 | 23 | |
+
+## 实施顺序
+
+按需求七阶段推进，每阶段只动该阶段的问题，独立提交：
+
+| 阶段 | 处理问题 |
+| --- | --- |
+| 二·流式状态 | P0-01, P0-02, P1-03, P1-04, P1-05, P0-22（chat 部分） |
+| 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13 |
+| 四·协议模型认证用量 | P1-14, P2-15, P1-16, P0-17, P1-18, P1-19, P1-20, P1-21 |
+| 五·资源与日志 | P2-23 |
+| 六·工程结构与回归 | P0-22（补全）、集成测试 |
+| 七·文档与发布 | CHANGELOG / 安装包 / SHA256 |
