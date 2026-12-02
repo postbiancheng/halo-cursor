@@ -5,7 +5,7 @@ use super::{
     proto::{self, Field, FrameDecoder, Pb},
     proto_fields as f,
     stream::{
-        decide_end, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd,
+        self, decide_end, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd,
         Timeouts, ToolCallState, UsageState,
     },
 };
@@ -531,6 +531,12 @@ struct StreamOut<'a> {
     last_text_ms: Option<i64>,
     conversation: ConversationState,
     usage: UsageState,
+    /// Hard ceiling on accumulated reply text (requirement 6).
+    max_output_bytes: usize,
+    /// Tail of the text already emitted, held only between a continuation and
+    /// the first content delta of the resumed attempt, so a repeated prefix is
+    /// dropped instead of being sent twice.
+    resume_tail: Option<String>,
     /// A one-off note attached to the first frame (for example "this model is
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
@@ -539,6 +545,7 @@ struct StreamOut<'a> {
 
 impl StreamOut<'_> {
     fn delta(&mut self, delta: Value) -> Result<()> {
+        let mut delta = delta;
         // Read the clock once, before anything reaches the wire: the timestamps
         // describe when the delta arrived, and keeping the clock call ahead of
         // the head preserves the "head, then content" order on the stream.
@@ -551,7 +558,11 @@ impl StreamOut<'_> {
         }
         let mut visible = false;
         if let Some(text) = delta["content"].as_str() {
-            self.conversation.text.push_str(text);
+            let text = self.trim_resume(text);
+            if text.len() != delta["content"].as_str().unwrap_or("").len() {
+                delta["content"] = json!(text);
+            }
+            self.conversation.text.push_str(&text);
             visible |= !text.is_empty();
         }
         if let Some(text) = delta["reasoning_content"].as_str() {
@@ -565,7 +576,34 @@ impl StreamOut<'_> {
         if delta.get("tool_calls").is_some() {
             self.conversation.tools_started = true;
         }
+        // Requirement 6: one generation may not grow the reply buffer without
+        // bound. The cap is far above any real answer, so only a runaway
+        // upstream loop can reach it, and reaching it is an explicit failure
+        // rather than an out-of-memory abort.
+        if self.conversation.text.len() > self.max_output_bytes {
+            return Err(Error::http(
+                502,
+                format!(
+                    "Cursor 输出超过插件缓冲上限（{} MiB），已中止本次生成",
+                    self.max_output_bytes / (1024 * 1024)
+                ),
+            )
+            .with_code(codes::PLUGIN_RESOURCE_LIMIT));
+        }
         self.emit(delta, Value::Null, None)
+    }
+
+    /// Drops a repeated prefix at the start of the first non-empty content delta
+    /// after a continuation, then stops trimming for the rest of the attempt.
+    fn trim_resume(&mut self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let Some(tail) = self.resume_tail.take() else {
+            return text.to_string();
+        };
+        let drop = stream::trim_overlap(&tail, text);
+        text[drop..].to_string()
     }
 
     fn record_usage(&mut self, usage: Option<UsageState>) {
@@ -714,10 +752,19 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         last_text_ms: None,
         conversation: ConversationState::default(),
         usage: UsageState::default(),
+        max_output_bytes: timeouts.max_output_bytes,
+        resume_tail: None,
         notice: model_note,
     };
     let mut context = RunContext::new(messages, &tools);
-    let mut recovery = RecoveryState::new(0).starting_now(sdk::now());
+    // Requirement 6.9: a resumed generation is a fresh sample, so it cannot be
+    // trusted to keep a structured reply (JSON schema / JSON object mode) valid.
+    // Structured requests therefore do not continue at all: a cut is reported as
+    // a partial-output failure instead of returning malformed JSON.
+    let structured = body.get("response_format").is_some() || body["text"]["format"].is_object();
+    let mut recovery = RecoveryState::new(0)
+        .starting_now(sdk::now())
+        .restricting(structured);
     // Requirement 9.1: at most one credential refresh per generation, and only
     // while nothing has been streamed to the caller yet.
     let mut refreshed = false;
@@ -845,7 +892,20 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 }))?;
                 last = CONTINUE_USER.to_string();
                 out.conversation.checkpoint();
+                // Requirement 6.5: the resumed generation can restart inside the
+                // sentence it was handed, so hold the tail of what was already
+                // emitted and drop the repeat before it reaches the caller.
+                out.resume_tail = Some(out.conversation.tail(stream::RESUME_OVERLAP_LIMIT));
                 recovery.continues += 1;
+                // Requirement 6.2: a bounded backoff between continuations. An
+                // upstream that just closed the connection is more likely to
+                // close again immediately, and retrying without a pause turns a
+                // slow generation into a hot loop against it.
+                let wait_ms = recovery.backoff_ms();
+                if wait_ms > 0 {
+                    sdk::sleep(wait_ms as u64)?;
+                    diag.recovery_waits_ms = diag.recovery_waits_ms.saturating_add(wait_ms);
+                }
                 let next = context.build_run(&last, &model, &conv, max_mode, &params)?;
                 if !recovery.body_allows(next.len(), &timeouts) {
                     return Err(Error::http(

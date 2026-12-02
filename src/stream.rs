@@ -54,7 +54,48 @@ pub struct Timeouts {
     pub max_request_bytes: usize,
     /// Extra bytes allowed above the first request before a continuation is refused.
     pub recovery_body_slack_bytes: usize,
+    /// Hard ceiling on the text one generation may accumulate. A runaway loop
+    /// upstream must not be able to grow the reply buffer until the instance
+    /// runs out of memory (requirement 6: bounded output buffer).
+    pub max_output_bytes: usize,
 }
+/// Absolute ceiling on upstream attempts per generation, whatever the settings
+/// ask for. At the observed ~30 s upstream connection lifetime this bounds one
+/// generation at roughly four minutes of upstream work.
+pub const MAX_ATTEMPTS_CEILING: u32 = 8;
+
+/// How many bytes of an already-emitted tail a resumed reply may repeat before
+/// the plugin starts writing again.
+pub const RESUME_OVERLAP_LIMIT: usize = 400;
+
+/// Length in bytes of the repeated prefix at the start of incoming.
+///
+/// A continuation is a new upstream generation that was handed the text so far,
+/// so it often restarts mid-sentence. Emitting that prefix twice is the most
+/// visible defect of any resume mechanism, so the caller drops it before
+/// anything reaches the client. Only a repeat of at least 8 characters counts;
+/// shorter matches are ordinary words and trimming them would corrupt real text.
+pub fn trim_overlap(tail: &str, incoming: &str) -> usize {
+    let haystack = tail.as_bytes();
+    let needle = incoming.as_bytes();
+    let limit = haystack.len().min(needle.len()).min(RESUME_OVERLAP_LIMIT);
+    if limit < 8 {
+        return 0;
+    }
+    let mut best = 0;
+    for len in 8..=limit {
+        if haystack[haystack.len() - len..] == needle[..len] {
+            best = len;
+        }
+    }
+    // Never cut inside a UTF-8 sequence: the caller slices by bytes, so the
+    // slice *start* has to be a character boundary.
+    while best > 0 && !incoming.is_char_boundary(best) {
+        best -= 1;
+    }
+    best
+}
+
 /// Every way a RunSSE attempt can end. Requirement 3.5 calls for these to be
 /// distinguished rather than collapsed into one error: an incomplete frame EOF
 /// and a clean end-frame are not the same event, and a host idle timeout is not
@@ -165,6 +206,17 @@ impl ConversationState {
     pub fn checkpoint(&mut self) {
         self.continued_from = self.text.len();
         self.reasoning_from = self.reasoning.len();
+    }
+
+    /// The last at most limit bytes of emitted text, cut on a character
+    /// boundary. It is the haystack for repeated-prefix detection: a resumed
+    /// generation usually restarts inside the sentence it was handed.
+    pub fn tail(&self, limit: usize) -> String {
+        let mut start = self.text.len().saturating_sub(limit);
+        while start < self.text.len() && !self.text.is_char_boundary(start) {
+            start += 1;
+        }
+        self.text[start..].to_string()
     }
 }
 
@@ -392,6 +444,11 @@ pub struct RecoveryState {
     /// Set by note_now once the generation outlived the soft budget, so
     /// continuation stops without any single download being cut short.
     pub budget_exhausted: bool,
+    /// True when the caller asked for a machine-parsed reply (structured
+    /// output). Splicing a second generation onto half a JSON document cannot
+    /// produce a valid document, so continuation is refused and the caller gets
+    /// an explicit partial reply instead.
+    pub structured: bool,
 }
 
 impl RecoveryState {
@@ -403,7 +460,25 @@ impl RecoveryState {
             first_body_bytes,
             started_at_ms: 0,
             budget_exhausted: false,
+            structured: false,
         }
+    }
+
+    /// Marks a request whose reply the caller will parse as data.
+    pub fn restricting(mut self, structured: bool) -> Self {
+        self.structured = structured;
+        self
+    }
+
+    /// Delay before the next continuation: 250 ms, 500 ms, 1 s, then 2 s.
+    ///
+    /// The upstream cut that ends a long generation is usually a connection
+    /// lifetime limit, not a transient error, so a tight retry loop only burns
+    /// fuel and the caller's patience. The delay is bounded so a provider that
+    /// recovers instantly is not slowed down either.
+    pub fn backoff_ms(&self) -> i64 {
+        let step = self.continues.saturating_sub(1).min(3);
+        250_i64.saturating_mul(1_i64 << step).min(2_000)
     }
 
     /// Anchors the generation start so the soft budget can be measured. Tests
@@ -424,10 +499,11 @@ impl RecoveryState {
         }
     }
 
-    /// Continuation is allowed only below the effective cap and while the
-    /// generation is still inside its soft budget.
+    /// Continuation is allowed only below the effective cap, while the
+    /// generation is still inside its soft budget, and only for a reply the
+    /// caller reads as text.
     pub fn can_continue(&self, timeouts: &Timeouts) -> bool {
-        self.continues < timeouts.max_continues && !self.budget_exhausted
+        self.continues < timeouts.max_continues && !self.budget_exhausted && !self.structured
     }
 
     /// Refuses a continuation whose transcript outgrew the permitted bound.
@@ -529,10 +605,15 @@ pub fn decide_end(
             // An idle stream is the same cut as any other transport stop: it may
             // only be continued through the shared recovery gate, which refuses
             // once tool semantics were entered or the budget is spent.
-            if can_recover(conv, attempt, batch, recovery, timeouts) {
+            if !attempt.produced_output() && !conv.has_output() {
+                EndDecision::Fail(super::codes::STREAM_IDLE)
+            } else if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
             } else {
-                EndDecision::Fail(super::codes::STREAM_IDLE)
+                // Output already reached the caller, so the failure they see is a
+                // truncated reply, not a silent idle. The transport fact is kept
+                // separately as the diagnostic end reason.
+                EndDecision::Fail(super::codes::PARTIAL_STREAM)
             }
         }
     }
@@ -590,12 +671,25 @@ impl Timeouts {
             max_continues: 2,
             max_request_bytes: 4 * 1024 * 1024,
             recovery_body_slack_bytes: 256 * 1024,
+            max_output_bytes: 8 * 1024 * 1024,
         }
     }
 
     /// The same deadlines with the continuation cap supplied by settings.
+    ///
+    /// The attempt budget is derived from the continuation budget instead of
+    /// being a separate constant: every continuation *is* one upstream attempt,
+    /// so a fixed max_attempts of 3 silently capped a configured 5 at 3 and made
+    /// the setting unreachable. The absolute ceiling still bounds a runaway
+    /// configuration.
     pub const fn with_max_continues(mut self, max_continues: u32) -> Self {
         self.max_continues = max_continues;
+        let attempts = max_continues.saturating_add(1);
+        self.max_attempts = if attempts > MAX_ATTEMPTS_CEILING {
+            MAX_ATTEMPTS_CEILING
+        } else {
+            attempts
+        };
         self
     }
 }
@@ -1070,6 +1164,8 @@ mod tests {
             expected: 3,
             ..Default::default()
         };
+        // The caller already holds text, so the honest code is a truncated
+        // reply; the idle transport is recorded as the diagnostic end reason.
         assert_eq!(
             decide_end(
                 StreamEnd::StreamIdle,
@@ -1079,7 +1175,7 @@ mod tests {
                 &RecoveryState::new(1024),
                 &timeouts()
             ),
-            EndDecision::Fail(codes::STREAM_IDLE)
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -1104,5 +1200,97 @@ mod tests {
             ),
             EndDecision::Continue
         );
+    }
+
+    #[test]
+    fn the_attempt_budget_follows_the_continuation_cap() {
+        // Requirement 6.3: every continuation is one more upstream attempt, so a
+        // fixed attempt budget of 3 silently capped a configured 5 at 3.
+        assert_eq!(Timeouts::production().with_max_continues(0).max_attempts, 1);
+        assert_eq!(Timeouts::production().with_max_continues(2).max_attempts, 3);
+        assert_eq!(Timeouts::production().with_max_continues(5).max_attempts, 6);
+        // The ceiling still bounds a runaway configuration.
+        assert_eq!(
+            Timeouts::production().with_max_continues(256).max_attempts,
+            MAX_ATTEMPTS_CEILING
+        );
+    }
+
+    #[test]
+    fn a_structured_request_never_continues() {
+        // Requirement 6.9: a resumed generation is a new sample, so it cannot be
+        // trusted to keep a JSON-schema reply valid.
+        let (conv, attempt, batch, _) = recovered();
+        let structured = RecoveryState::new(1024).restricting(true);
+        assert!(!structured.can_continue(&timeouts()));
+        assert_eq!(
+            decide_end(
+                StreamEnd::StreamIdle,
+                &conv,
+                &attempt,
+                &batch,
+                &structured,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
+        );
+        assert!(RecoveryState::new(1024)
+            .restricting(false)
+            .can_continue(&timeouts()));
+    }
+
+    #[test]
+    fn continuation_backoff_is_bounded_and_starts_small() {
+        // Requirement 6.2: a bounded pause between continuations, never a hot
+        // retry loop, and never a long enough pause to look like a hang.
+        let mut recovery = RecoveryState::new(1024);
+        assert_eq!(recovery.backoff_ms(), 250);
+        recovery.continues = 1;
+        assert_eq!(recovery.backoff_ms(), 250);
+        recovery.continues = 2;
+        assert_eq!(recovery.backoff_ms(), 500);
+        recovery.continues = 3;
+        assert_eq!(recovery.backoff_ms(), 1_000);
+        recovery.continues = 4;
+        assert_eq!(recovery.backoff_ms(), 2_000);
+        recovery.continues = 9;
+        assert_eq!(recovery.backoff_ms(), 2_000);
+    }
+
+    #[test]
+    fn a_repeated_prefix_is_trimmed_only_when_it_is_long() {
+        // Short matches are ordinary words ("the " / "and") and trimming them
+        // would corrupt real text, so only a genuine restart is deduplicated.
+        assert_eq!(trim_overlap("hello world", "hello world again"), 11);
+        assert_eq!(trim_overlap("abcdefgh", "abc"), 0);
+        assert_eq!(trim_overlap("", "anything"), 0);
+        assert_eq!(trim_overlap("tail", "tailgrowth"), 0);
+        // A continuation that restarts mid-word.
+        assert_eq!(
+            trim_overlap("...the quick brown fox", " brown fox jumps"),
+            10
+        );
+    }
+
+    #[test]
+    fn overlap_trimming_never_splits_a_character() {
+        // Chinese text has no word boundaries, so a byte-length trim would cut
+        // through a 3-byte character and panic on the caller's slice.
+        let tail = "结果如下：这是一段中文输出内容展示";
+        let incoming = "中文输出内容展示继续写下去";
+        let cut = trim_overlap(tail, incoming);
+        assert_eq!(cut, "中文输出内容展示".len());
+        assert!(incoming.is_char_boundary(cut));
+        assert_eq!(&incoming[cut..], "继续写下去");
+    }
+
+    #[test]
+    fn conversation_tail_respects_character_boundaries() {
+        let mut conv = ConversationState::default();
+        conv.text.push_str("一二三四五");
+        let tail = conv.tail(4);
+        assert!(tail.len() <= 9, "tail was {tail:?}");
+        assert!("一二三四五".ends_with(&tail));
+        assert_eq!(conv.tail(1_000), "一二三四五");
     }
 }

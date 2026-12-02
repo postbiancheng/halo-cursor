@@ -904,3 +904,69 @@ test("classify returns the host envelope types, never a string code", () => {
   assert.equal(hostRun({method: "classify", params: cases[2]}).output.result.upstream_code, null)
   assert.equal(hostRun({method: "classify", params: cases[1]}).output.result.reset_at, 1796206727207)
 })
+
+test("a configured continuation budget above three is actually granted", () => {
+  // Requirement 6.3: the attempt budget used to be a fixed constant of three, so
+  // a configured maxStreamContinues of five stopped after three continuations
+  // and the setting was dead. The budget now derives from the setting.
+  const run = hostRun({
+    settings: {maxStreamContinues: 5},
+    attempts: Array.from({length: 9}, (_, index) => ({chunks: [content(String(index))]})),
+  })
+  assert.equal(run.attempts, 6)
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /已续写 5 次（配置上限 5 次）/)
+})
+
+test("a resumed generation does not repeat the text the caller already has", () => {
+  // Requirement 6.5: the resumed generation is handed the text so far and often
+  // restarts mid-sentence, so an untrimmed prefix would be printed twice.
+  const first = "配置续写验证：前一段输出到这里"
+  const run = hostRun({
+    attempts: [
+      {chunks: [content(first)]},
+      {chunks: [content("输出到这里，然后继续写新的内容"), end()]},
+    ],
+  })
+  assert.equal(run.attempts, 2)
+  assert.equal(run.done, true)
+  const text = run.frames
+    .map((row) => row.choices[0].delta.content)
+    .filter(Boolean)
+    .join("")
+  assert.equal(text, first + "，然后继续写新的内容")
+  assert.equal(text.split("输出到这里").length - 1, 1)
+})
+
+test("continuations wait a bounded backoff before reopening the upstream", () => {
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("first")]},
+      {chunks: [content("second")]},
+      {chunks: [content("third"), end()]},
+    ],
+  })
+  assert.equal(run.attempts, 3)
+  assert.equal(run.done, true)
+  assert.deepEqual(run.sleeps, [250, 500])
+})
+
+test("a structured reply is never continued", () => {
+  // Requirement 6.9: a resumed generation is a new sample, so it cannot be
+  // trusted to keep a JSON-schema reply valid. The cut is reported as partial
+  // output instead of returning malformed JSON.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      response_format: {type: "json_schema", json_schema: {name: "reply", schema: {type: "object"}}},
+    },
+    attempts: [{chunks: [content("{\"a\":")]}],
+  })
+  assert.equal(run.attempts, 1)
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /已续写 0 次/)
+})
+
