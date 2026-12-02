@@ -1,8 +1,9 @@
 //! Cursor Agent RunSSE + BidiAppend chat forward (HTTP/1.1, Magpie-aligned).
 
 use super::{
-    auth, client, config, errors, models,
+    auth, client, codes, config, errors, models,
     proto::{self, Field, FrameDecoder, Pb},
+    proto_fields as f,
     stream::{
         decide_end, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd,
         Timeouts, ToolCallState, UsageState,
@@ -58,8 +59,9 @@ fn parse_args(raw: &str) -> Result<Value> {
     if raw.trim().is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(raw)
-        .map_err(|_| Error::http(400, "工具调用参数不是有效 JSON").with_code("cursor_invalid_tool_args"))
+    serde_json::from_str(raw).map_err(|_| {
+        Error::http(400, "工具调用参数不是有效 JSON").with_code(codes::INVALID_TOOL_ARGS)
+    })
 }
 
 struct ToolDef {
@@ -273,22 +275,22 @@ fn conversation_blobs(body: &Value, tools: &[ToolDef]) -> Result<(Vec<Vec<u8>>, 
 }
 
 fn tool_def_bytes(t: &ToolDef) -> Vec<u8> {
-    let mut d = Pb::new().str(1, &t.name);
+    let mut d = Pb::new().str(f::TOOL_NAME, &t.name);
     if !t.description.is_empty() {
-        d = d.str(2, &t.description);
+        d = d.str(f::TOOL_DESCRIPTION, &t.description);
     }
-    d.bytes(3, &proto::pb_value(&t.schema))
-        .str(4, NS)
-        .str(5, &t.name)
-        .str(6, &t.schema_text)
+    d.bytes(f::TOOL_SCHEMA, &proto::pb_value(&t.schema))
+        .str(f::TOOL_NAMESPACE, NS)
+        .str(f::TOOL_NAME_ALIAS, &t.name)
+        .str(f::TOOL_SCHEMA_TEXT, &t.schema_text)
         .done()
 }
 
 fn env_bytes() -> Vec<u8> {
     Pb::new()
-        .str(1, "macos")
-        .str(2, "/tmp")
-        .str(10, "UTC")
+        .str(f::ENV_OS, "macos")
+        .str(f::ENV_CWD, "/tmp")
+        .str(f::ENV_TIMEZONE, "UTC")
         .done()
 }
 
@@ -316,18 +318,20 @@ impl RunContext {
             .map(|message| put_blob(&mut blobs, message))
             .collect();
 
-        let mut rc = Pb::new().bytes(4, &env_bytes());
+        let mut rc = Pb::new().bytes(f::RC_ENVIRONMENT, &env_bytes());
         let mut mcp = Pb::new();
         for tool in tools {
             let definition = tool_def_bytes(tool);
-            rc = rc.bytes(7, &definition);
-            mcp = mcp.bytes(1, &definition);
+            rc = rc.bytes(f::RC_TOOLS, &definition);
+            mcp = mcp.bytes(f::MCP_TOOL, &definition);
         }
         Self {
             messages,
             blobs,
             turn_blobs: BlobMap::new(),
-            action: Pb::new().nested(2, Pb::new().nested(2, rc)).done(),
+            action: Pb::new()
+                .nested(f::ACTION_RUN, Pb::new().nested(f::ACTION_RUN_CONTEXT, rc))
+                .done(),
             mcp: mcp.done(),
         }
     }
@@ -350,24 +354,40 @@ impl RunContext {
         self.turn_blobs.clear();
         let mut state = Pb::new();
         for id in &self.messages {
-            state = state.bytes(1, id);
+            state = state.bytes(f::STATE_BLOB, id);
         }
         let mid = client::uuid_v4()?;
-        let user = Pb::new().str(1, last_user).str(2, &mid).varint(4, 1).done();
+        let user = Pb::new()
+            .str(f::USER_TEXT, last_user)
+            .str(f::USER_ID, &mid)
+            .varint(f::USER_KIND, 1)
+            .done();
         let user_id = put_blob(&mut self.turn_blobs, user);
-        let turn_inner = Pb::new().bytes(1, &user_id).str(10, &mid).done();
-        let turn = Pb::new().bytes(1, &turn_inner).done();
+        let turn_inner = Pb::new()
+            .bytes(f::TURN_USER, &user_id)
+            .str(f::TURN_ID, &mid)
+            .done();
+        let turn = Pb::new().bytes(f::TURN_WRAPPER, &turn_inner).done();
         let turn_id = put_blob(&mut self.turn_blobs, turn);
-        state = state.bytes(8, &turn_id).varint(10, 1).str(22, "cli");
+        state = state
+            .bytes(f::STATE_TURN, &turn_id)
+            .varint(f::STATE_MODE, 1)
+            .str(f::STATE_CLIENT, "cli");
 
-        let mut details = Pb::new().str(1, model).str(3, model).str(4, model);
-        let mut requested = Pb::new().str(1, model);
+        let mut details = Pb::new()
+            .str(f::DETAILS_MODEL, model)
+            .str(f::DETAILS_MODEL_SLUG, model)
+            .str(f::DETAILS_MODEL_DISPLAY, model);
+        let mut requested = Pb::new().str(f::REQUESTED_MODEL, model);
         if max_mode {
-            details = details.varint(7, 1);
-            requested = requested.varint(2, 1);
+            details = details.varint(f::DETAILS_MAX_MODE, 1);
+            requested = requested.varint(f::REQUESTED_MAX_MODE, 1);
         }
         for (id, value) in params {
-            requested = requested.nested(3, Pb::new().str(1, id).str(2, value));
+            requested = requested.nested(
+                f::REQUESTED_PARAM,
+                Pb::new().str(f::PARAM_ID, id).str(f::PARAM_VALUE, value),
+            );
         }
 
         let cid = if conv.is_empty() {
@@ -377,16 +397,16 @@ impl RunContext {
         };
 
         let rr = Pb::new()
-            .nested(1, state)
-            .bytes(2, &self.action)
-            .nested(3, details)
-            .bytes(4, &self.mcp)
-            .str(5, &cid)
-            .nested(9, requested)
-            .varint(19, 1)
-            .varint(37, 1);
+            .nested(f::RUN_STATE, state)
+            .bytes(f::RUN_ACTION, &self.action)
+            .nested(f::RUN_MODEL_DETAILS, details)
+            .bytes(f::RUN_MCP, &self.mcp)
+            .str(f::RUN_CONVERSATION, &cid)
+            .nested(f::RUN_REQUESTED_MODEL, requested)
+            .varint(f::RUN_MODE, 1)
+            .varint(f::RUN_STREAM, 1);
 
-        Ok(Pb::new().nested(1, rr).done())
+        Ok(Pb::new().nested(f::RUN_WRAPPER, rr).done())
     }
 }
 
@@ -455,9 +475,12 @@ pub(crate) fn bidi_append(
     let mut encoded = vec![0; msg.len() * 2];
     hex::encode_to_slice(msg, &mut encoded).expect("hex output is twice the input length");
     let body = Pb::new()
-        .bytes(1, &encoded)
-        .nested(2, Pb::new().str(1, request_id))
-        .varint(3, seq)
+        .bytes(f::APPEND_DATA, &encoded)
+        .nested(
+            f::APPEND_REQUEST_ID,
+            Pb::new().str(f::OPEN_REQUEST_ID, request_id),
+        )
+        .varint(f::APPEND_SEQ, seq)
         .done();
     let mut h = headers.clone();
     h["content-type"] = json!("application/proto");
@@ -467,7 +490,7 @@ pub(crate) fn bidi_append(
     }
     let unconfirmed = |mut error: Error| {
         error.message = format!("Cursor BidiAppend 确认失败：{}", error.message);
-        error.code = Some("cursor_append_unconfirmed".into());
+        error.code = Some(codes::APPEND_UNCONFIRMED.into());
         error
     };
     let deadline = sdk::now().saturating_add(append_timeout_ms as i64);
@@ -555,7 +578,11 @@ fn is_heartbeat(messages: &[Field]) -> bool {
     !messages.is_empty()
         && messages.iter().all(|message| {
             let updates = proto::fields(&message.data);
-            message.num == 1 && !updates.is_empty() && updates.iter().all(|update| update.num == 13)
+            message.num == f::MSG_UPDATE
+                && !updates.is_empty()
+                && updates
+                    .iter()
+                    .all(|update| update.num == f::UPDATE_HEARTBEAT)
         })
 }
 
@@ -655,7 +682,7 @@ pub fn forward(body: Value) -> Result<()> {
             Err(mut error)
                 if !max_mode
                     && !out.head_sent
-                    && error.code.as_deref() == Some("cursor_max_mode_required") =>
+                    && error.code.as_deref() == Some(codes::MAX_MODE_REQUIRED) =>
             {
                 if !auto_max_mode {
                     error.message = format!(
@@ -715,7 +742,7 @@ pub fn forward(body: Value) -> Result<()> {
                             recovery.first_body_bytes
                         ),
                     )
-                    .with_code("cursor_partial_stream"));
+                    .with_code(codes::PARTIAL_STREAM));
                 }
             }
             Ok(AttemptEnd::Finished) => return Ok(()),
@@ -738,7 +765,7 @@ pub fn forward(body: Value) -> Result<()> {
                 } else {
                     error.message = format!("Cursor 流已输出后中断：{}", error.message);
                 }
-                error.code = Some("cursor_partial_stream".into());
+                error.code = Some(codes::PARTIAL_STREAM.into());
                 return Err(with_note(error, max_mode_note.as_deref()));
             }
             Err(error) => return Err(with_note(error, max_mode_note.as_deref())),
@@ -768,7 +795,7 @@ fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts) -> Error 
             recovery.continues, timeouts.max_continues
         ),
     )
-    .with_code("cursor_partial_stream")
+    .with_code(codes::PARTIAL_STREAM)
 }
 
 /// Turns a `decide_end` verdict into the attempt outcome, keeping "continue
@@ -789,23 +816,25 @@ fn decision_error(decision: EndDecision, recovery: &RecoveryState, timeouts: &Ti
     match decision {
         EndDecision::Continue => partial_stream_error(recovery, timeouts),
         EndDecision::Finish | EndDecision::FinishTools => {
-            Error::http(502, "Cursor 回复提前结束").with_code("cursor_stream_eof")
+            Error::http(502, "Cursor 回复提前结束").with_code(codes::STREAM_EOF)
         }
         EndDecision::Fail(code) => {
             let message = match code {
-                "cursor_tool_batch_incomplete" => "Cursor 工具调用批次未收全",
-                "cursor_empty_reply" => "Cursor 返回空回复",
-                "cursor_stream_eof" => "Cursor 回复中断（EOF，缺少结束帧）",
-                "cursor_stream_idle" => "Cursor 流长时间没有有效事件",
-                "cursor_first_output_timeout" => "Cursor 流等待首个有效输出超时",
-                "cursor_cancelled" => "Cursor 请求已取消",
-                "cursor_stream_error" => "Cursor 流读取失败",
+                codes::TOOL_BATCH_INCOMPLETE => "Cursor 工具调用批次未收全",
+                codes::EMPTY_REPLY => "Cursor 返回空回复",
+                codes::STREAM_EOF => "Cursor 回复中断（EOF，缺少结束帧）",
+                codes::STREAM_IDLE => "Cursor 流长时间没有有效事件",
+                codes::FIRST_OUTPUT_TIMEOUT => "Cursor 流等待首个有效输出超时",
+                codes::CANCELLED => "Cursor 请求已取消",
+                codes::STREAM_ERROR => "Cursor 流读取失败",
                 _ => "Cursor 流已输出后中断",
             };
-            let status = if code == "cursor_first_output_timeout" || code == "cursor_stream_idle" {
-                504
-            } else {
-                502
+            // Only the two deadline codes are a gateway timeout; everything else
+            // is a bad-gateway condition. Requirement 11: the mapping lives here,
+            // once, instead of at each call site.
+            let status = match codes::category(code) {
+                "timeout" => 504,
+                _ => 502,
             };
             Error::http(status, message).with_code(code)
         }
@@ -855,7 +884,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         recovery,
         timeouts,
     } = request;
-    let open_body = proto::frame(&Pb::new().str(1, request_id).done());
+    let open_body = proto::frame(&Pb::new().str(f::OPEN_REQUEST_ID, request_id).done());
     // Do not pass timeout_ms: Agent2API treats it as a hard total deadline on
     // the upstream download. Magpie's RunSSE fetch likewise has no wall-clock
     // AbortSignal; longevity is gated by stream-idle plus our own stall checks.
@@ -947,7 +976,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             match bidi_append(
                 headers,
                 request_id,
-                &Pb::new().bytes(7, &[]).done(),
+                &Pb::new().bytes(f::HEARTBEAT_PAYLOAD, &[]).done(),
                 attempt.seq,
                 timeouts.append_timeout_ms,
             ) {
@@ -962,7 +991,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                     attempt.last_beat = sdk::now();
                     if attempt.heartbeat_failures > timeouts.heartbeat_retries {
                         return Ok(AttemptEnd::Ended(
-                            EndDecision::Fail("cursor_stream_error"),
+                            EndDecision::Fail(codes::STREAM_ERROR),
                             usage.take(),
                             Some(format!(
                                 "{}；{} 次连续上行心跳失败",
@@ -1012,14 +1041,8 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                 } else {
                     StreamEnd::TransportError
                 };
-                let decision = decide_end(
-                    end,
-                    &out.conversation,
-                    &attempt,
-                    &batch,
-                    recovery,
-                    timeouts,
-                );
+                let decision =
+                    decide_end(end, &out.conversation, &attempt, &batch, recovery, timeouts);
                 return Ok(outcome(decision, usage.take(), Some(error.message)));
             }
         };
@@ -1033,14 +1056,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             } else {
                 StreamEnd::EofCompleteFrames
             };
-            let decision = decide_end(
-                end,
-                &out.conversation,
-                &attempt,
-                &batch,
-                recovery,
-                timeouts,
-            );
+            let decision = decide_end(end, &out.conversation, &attempt, &batch, recovery, timeouts);
             return Ok(outcome(decision, usage.take(), Some(diagnostic)));
         };
         if chunk.is_empty() {
@@ -1055,7 +1071,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
 
         let frames = decoder
             .push(&chunk)
-            .map_err(|error| Error::http(502, error).with_code("cursor_connect_protocol"))?;
+            .map_err(|error| Error::http(502, error).with_code(codes::CONNECT_PROTOCOL))?;
         let mut frames = frames.into_iter().peekable();
         while let Some(frame) = frames.next() {
             if frame.end {
@@ -1090,42 +1106,55 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             }
             for message in messages {
                 match message.num {
-                    1 => {
+                    f::MSG_UPDATE => {
                         for update in proto::checked_fields_502(&message.data)? {
                             let fields = proto::checked_fields_502(&update.data)?;
                             match update.num {
-                                1 | 4 => {
-                                    let text = proto::pb_str(&fields, 1);
+                                f::UPDATE_TEXT | f::UPDATE_REASONING => {
+                                    let text = proto::pb_str(&fields, f::TEXT_CONTENT);
                                     if !text.is_empty() {
-                                        if update.num == 1 {
+                                        if update.num == f::UPDATE_TEXT {
                                             attempt.wrote = true;
                                         } else {
                                             attempt.reasoned = true;
                                         }
-                                        out.delta(if update.num == 1 {
+                                        out.delta(if update.num == f::UPDATE_TEXT {
                                             json!({"content":text})
                                         } else {
                                             json!({"reasoning_content":text})
                                         })?;
                                     }
                                 }
-                                2 | 3 | 7 => batch.update(
+                                f::UPDATE_TOOL_STARTED
+                                | f::UPDATE_TOOL_COMPLETED
+                                | f::UPDATE_TOOL_WRITING => batch.update(
                                     update.num,
-                                    proto::pb_str(&fields, 1).replace('\n', "__"),
+                                    proto::pb_str(&fields, f::TOOL_EVENT_ID).replace('\n', "__"),
                                 ),
-                                14 => {
+                                f::UPDATE_TURN_ENDED => {
                                     attempt.turn_ended = true;
-                                    usage.get_or_insert_with(UsageState::default).update(&fields, 0);
+                                    usage
+                                        .get_or_insert_with(UsageState::default)
+                                        .update(&fields, 0);
                                 }
-                                27 => batch.expected = proto::pb_num(&fields, 1),
-                                31 if fields.iter().any(|f| (2..=6).contains(&f.num)) => {
-                                    usage.get_or_insert_with(UsageState::default).update(&fields, 1);
+                                f::UPDATE_TOOL_COUNT => {
+                                    batch.expected = proto::pb_num(&fields, f::TOOL_COUNT_VALUE)
+                                }
+                                f::UPDATE_USAGE
+                                    if fields.iter().any(|field| {
+                                        (f::USAGE_OUTPUT..=f::USAGE_REASONING + 1)
+                                            .contains(&field.num)
+                                    }) =>
+                                {
+                                    usage
+                                        .get_or_insert_with(UsageState::default)
+                                        .update(&fields, 1);
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    2 => {
+                    f::MSG_EXEC => {
                         let exec = proto::checked_fields_502(&message.data)?;
                         // Requirement 4.4: record that the upstream entered tool
                         // semantics before we know whether the call is answerable.
@@ -1148,11 +1177,11 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                                     "function":{"name":call["name"],"arguments":call["arguments"]}
                                 }]}))?;
                             }
-                        } else if !exec.iter().any(|field| field.num == 10) {
+                        } else if !exec.iter().any(|field| field.num == f::EXEC_ENVIRONMENT) {
                             batch.answered += 1;
                         }
                     }
-                    4 => handle_kv(
+                    f::MSG_KV => handle_kv(
                         &message.data,
                         context,
                         &mut attempt.seq,
@@ -1178,11 +1207,11 @@ fn handle_kv(
     append_timeout_ms: u64,
 ) -> Result<()> {
     let kv = proto::checked_fields_502(data)?;
-    let id = proto::pb_num(&kv, 1);
+    let id = proto::pb_num(&kv, f::KV_ID);
     for k in &kv {
-        if k.num == 2 {
+        if k.num == f::KV_GET {
             let fields = proto::checked_fields_502(&k.data)?;
-            let want = proto::field(&fields, 1)
+            let want = proto::field(&fields, f::KV_KEY)
                 .map(|field| hex::encode(&field.data))
                 .unwrap_or_default();
             let blob = context
@@ -1190,20 +1219,33 @@ fn handle_kv(
                 .get(&want)
                 .or_else(|| context.blobs.get(&want));
             let res = if let Some(b) = blob {
-                Pb::new().bytes(1, b).done()
+                Pb::new().bytes(f::KV_RESULT, b).done()
             } else {
                 Pb::new()
-                    .nested(2, Pb::new().str(1, "blob not found"))
+                    .nested(
+                        f::KV_RESULT_ERROR,
+                        Pb::new().str(f::KV_ERROR_MESSAGE, "blob not found"),
+                    )
                     .done()
             };
             let msg = Pb::new()
-                .nested(3, Pb::new().varint(1, id).bytes(2, &res))
+                .nested(
+                    f::KV_REPLY,
+                    Pb::new()
+                        .varint(f::KV_REPLY_ID, id)
+                        .bytes(f::KV_REPLY_BODY, &res),
+                )
                 .done();
             bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
             *seq += 1;
-        } else if k.num == 3 {
+        } else if k.num == f::KV_EXISTS {
             let msg = Pb::new()
-                .nested(3, Pb::new().varint(1, id).bytes(3, &[]))
+                .nested(
+                    f::KV_REPLY,
+                    Pb::new()
+                        .varint(f::KV_REPLY_ID, id)
+                        .bytes(f::KV_REPLY_EXISTS, &[]),
+                )
                 .done();
             bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
             *seq += 1;
@@ -1220,12 +1262,15 @@ fn handle_exec(
     request_id: &str,
     append_timeout_ms: u64,
 ) -> Result<Option<Value>> {
-    let id = proto::pb_num(es, 1);
-    let exec_id = proto::pb_str(es, 15);
+    let id = proto::pb_num(es, f::EXEC_ID);
+    let exec_id = proto::pb_str(es, f::EXEC_CALL_ID);
 
     let close_exec = |seq: &mut u64| -> Result<()> {
         let msg = Pb::new()
-            .nested(5, Pb::new().nested(1, Pb::new().varint(1, id)))
+            .nested(
+                f::EXEC_REPLY,
+                Pb::new().nested(f::EXEC_REPLY_CLOSE, Pb::new().varint(f::EXEC_REPLY_ID, id)),
+            )
             .done();
         bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
         *seq += 1;
@@ -1235,8 +1280,13 @@ fn handle_exec(
     let unavailable = |seq: &mut u64| -> Result<Option<Value>> {
         let msg = Pb::new()
             .nested(
-                5,
-                Pb::new().nested(2, Pb::new().varint(1, id).str(2, "not available")),
+                f::EXEC_REPLY,
+                Pb::new().nested(
+                    f::EXEC_REPLY_UNAVAILABLE,
+                    Pb::new()
+                        .varint(f::EXEC_REPLY_ID, id)
+                        .str(f::EXEC_REPLY_TEXT, "not available"),
+                ),
             )
             .done();
         bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
@@ -1247,16 +1297,16 @@ fn handle_exec(
 
     for e in es {
         match e.num {
-            11 => {
+            f::EXEC_TOOL_CALL => {
                 let a = proto::checked_fields_502(&e.data)?;
                 let mut args = serde_json::Map::new();
                 for kv in &a {
-                    if kv.num != 2 {
+                    if kv.num != f::CALL_ARGUMENTS {
                         continue;
                     }
                     let ef = proto::checked_fields_502(&kv.data)?;
-                    let key = proto::pb_str(&ef, 1);
-                    let value = match proto::field(&ef, 2) {
+                    let key = proto::pb_str(&ef, f::PARAM_ID);
+                    let value = match proto::field(&ef, f::PARAM_VALUE) {
                         Some(value) => proto::pb_any(&value.data)
                             .ok_or_else(|| Error::http(502, "Cursor 返回无效工具参数"))?,
                         None => Value::Null,
@@ -1264,9 +1314,9 @@ fn handle_exec(
                     args.insert(key, value);
                 }
                 let name = {
-                    let bare = proto::pb_str(&a, 5);
+                    let bare = proto::pb_str(&a, f::CALL_NAMESPACE);
                     if bare.is_empty() {
-                        let full = proto::pb_str(&a, 1);
+                        let full = proto::pb_str(&a, f::CALL_NAME);
                         full.strip_prefix(&format!("{NS}-"))
                             .unwrap_or(&full)
                             .to_string()
@@ -1275,7 +1325,7 @@ fn handle_exec(
                     }
                 };
                 let cid = {
-                    let raw = proto::pb_str(&a, 3).replace('\n', "__");
+                    let raw = proto::pb_str(&a, f::CALL_ID).replace('\n', "__");
                     if raw.is_empty() {
                         // Requirement 5.4: the id the caller echoes back must map
                         // one-to-one onto this call. The exec id is unique within
@@ -1314,26 +1364,52 @@ fn handle_exec(
                     "arguments": tool_args.to_string()
                 })));
             }
-            36 => {
-                let mut srv = Pb::new().str(1, NS).str(2, NS).str(7, "connected");
+            f::EXEC_MCP => {
+                let mut srv = Pb::new()
+                    .str(f::MCP_SERVER_NAMESPACE, NS)
+                    .str(f::MCP_SERVER_NAME, NS)
+                    .str(f::MCP_SERVER_STATUS, "connected");
                 for t in tools {
-                    srv = srv.bytes(5, &tool_def_bytes(t));
+                    srv = srv.bytes(f::MCP_SERVER_TOOLS, &tool_def_bytes(t));
                 }
-                let res = Pb::new().nested(1, Pb::new().nested(1, srv)).done();
+                let res = Pb::new()
+                    .nested(
+                        f::MCP_RESULT_WRAPPER,
+                        Pb::new().nested(f::MCP_RESULT_INNER, srv),
+                    )
+                    .done();
                 let msg = Pb::new()
-                    .nested(2, Pb::new().varint(1, id).str(15, &exec_id).bytes(36, &res))
+                    .nested(
+                        f::MSG_EXEC,
+                        Pb::new()
+                            .varint(f::EXEC_ID, id)
+                            .str(f::EXEC_CALL_ID, &exec_id)
+                            .bytes(f::EXEC_MCP, &res),
+                    )
                     .done();
                 bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
                 close_exec(seq)?;
                 return Ok(None);
             }
-            10 => {
+            f::EXEC_ENVIRONMENT => {
                 let res = Pb::new()
-                    .nested(1, Pb::new().nested(1, Pb::new().bytes(4, &env_bytes())))
+                    .nested(
+                        f::MCP_RESULT_WRAPPER,
+                        Pb::new().nested(
+                            f::MCP_RESULT_INNER,
+                            Pb::new().bytes(f::RC_ENVIRONMENT, &env_bytes()),
+                        ),
+                    )
                     .done();
                 let msg = Pb::new()
-                    .nested(2, Pb::new().varint(1, id).str(15, &exec_id).bytes(10, &res))
+                    .nested(
+                        f::MSG_EXEC,
+                        Pb::new()
+                            .varint(f::EXEC_ID, id)
+                            .str(f::EXEC_CALL_ID, &exec_id)
+                            .bytes(f::EXEC_ENVIRONMENT, &res),
+                    )
                     .done();
                 bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
@@ -1362,7 +1438,7 @@ mod tests {
         // silently turned into {}.
         let error = parse_args(r#"{"a":"#).unwrap_err();
         assert_eq!(error.status, Some(400));
-        assert_eq!(error.code.as_deref(), Some("cursor_invalid_tool_args"));
+        assert_eq!(error.code.as_deref(), Some(codes::INVALID_TOOL_ARGS));
     }
 
     #[test]
@@ -1383,8 +1459,8 @@ mod tests {
             AttemptEnd::Continue(..) => {}
             _ => panic!("Continue must map to AttemptEnd::Continue"),
         }
-        match outcome(EndDecision::Fail("cursor_stream_idle"), None, None) {
-            AttemptEnd::Ended(EndDecision::Fail("cursor_stream_idle"), ..) => {}
+        match outcome(EndDecision::Fail(codes::STREAM_IDLE), None, None) {
+            AttemptEnd::Ended(EndDecision::Fail(codes::STREAM_IDLE), ..) => {}
             _ => panic!("Fail must map to AttemptEnd::Ended"),
         }
     }

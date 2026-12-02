@@ -1,5 +1,6 @@
 //! Cursor upstream error classification for the Agent2API host.
 
+use super::codes;
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use time::{format_description::well_known::Rfc2822, OffsetDateTime};
 
@@ -167,12 +168,14 @@ fn upstream_error(operation: &str, status: u16, body: &Value, reset: Option<i64>
         .take(512)
         .collect();
     let kind = class["kind"].as_str().unwrap_or("fatal");
+    // Requirement 11: the code comes from the single table in `codes`, never
+    // from formatting the kind name at the call site.
     let code = if matches!(kind, "fatal" | "request_invalid" | "capacity")
         && max_mode_required(&message(body))
     {
-        "cursor_max_mode_required".into()
+        codes::MAX_MODE_REQUIRED
     } else {
-        format!("cursor_{kind}")
+        codes::for_kind(kind)
     };
     Error::http(classified, format!("Cursor {operation}：{detail}"))
         .with_code(code)
@@ -196,13 +199,16 @@ pub fn classify(status: u16, body: &Value) -> Value {
         }
     };
 
-    if code == "cursor_partial_stream" || raw.contains("Cursor 流已输出后中断") {
+    // Compare against canonical codes so a caller can report either the
+    // prefixed form or the bare kind without changing the classification.
+    let reported = codes::canonical(&code);
+    if reported == codes::PARTIAL_STREAM || raw.contains("Cursor 流已输出后中断") {
         return json!({"kind":"partial_stream","status":failed,"message":raw});
     }
-    if code == "cursor_append_unconfirmed" || raw.contains("Cursor BidiAppend 确认失败") {
+    if reported == codes::APPEND_UNCONFIRMED || raw.contains("Cursor BidiAppend 确认失败") {
         return json!({"kind":"append_unconfirmed","status":failed,"message":raw});
     }
-    if code == "plugin_resource_limit" || lower.contains("wasm 插件计算额度耗尽") {
+    if reported == codes::PLUGIN_RESOURCE_LIMIT || lower.contains("wasm 插件计算额度耗尽") {
         return json!({"kind":"plugin_resource_limit","status":failed,"message":raw});
     }
 
@@ -305,11 +311,15 @@ pub fn policy(status: u16, body: &Value) -> Value {
     let kind = class["kind"].as_str().unwrap_or("fatal");
     let stopped = matches!(
         code_text(body).as_str(),
-        "cursor_partial_stream" | "cursor_append_unconfirmed"
+        codes::PARTIAL_STREAM | codes::APPEND_UNCONFIRMED
     );
     json!({
         "stop": stopped || matches!(kind, "token_expired" | "content_blocked" | "request_invalid" | "client_version" | "partial_stream" | "append_unconfirmed" | "plugin_resource_limit"),
         "kind": kind,
+        // Requirement 11: callers get the category, not just the raw kind, so a
+        // host can group failures without knowing every kind name.
+        "code": codes::for_kind(kind),
+        "category": codes::category(codes::for_kind(kind)),
     })
 }
 
@@ -328,20 +338,21 @@ pub fn retry(params: &Value) -> Value {
         .and_then(|value| u16::try_from(value).ok())
         .unwrap_or(502);
     let class = classify(status, &params["body"]);
-    let code = reported_code(params);
+    // Normalise before matching: callers hand us either form.
+    let code = codes::canonical(reported_code(params));
     let kind = match code {
-        "cursor_quota_limited" => "quota_limited",
-        "cursor_rate_limited" => "rate_limited",
-        "cursor_capacity" => "capacity",
+        codes::QUOTA_LIMITED => "quota_limited",
+        codes::RATE_LIMITED => "rate_limited",
+        codes::CAPACITY => "capacity",
         _ => class["kind"].as_str().unwrap_or("fatal"),
     };
     if matches!(
         code,
-        "cursor_partial_stream"
-            | "cursor_append_unconfirmed"
-            | "cursor_max_mode_required"
-            | "cursor_client_version"
-            | "plugin_resource_limit"
+        codes::PARTIAL_STREAM
+            | codes::APPEND_UNCONFIRMED
+            | codes::MAX_MODE_REQUIRED
+            | codes::CLIENT_VERSION
+            | codes::PLUGIN_RESOURCE_LIMIT
     ) || matches!(
         kind,
         "token_expired"
@@ -480,7 +491,7 @@ mod tests {
         assert_eq!(wait["delay_ms"], 12_000);
         let limit = retry(&json!({"status":503,"attempt":2,"budget":10}));
         assert_eq!(limit["action"], "stop");
-        for code in ["cursor_partial_stream", "cursor_append_unconfirmed"] {
+        for code in [codes::PARTIAL_STREAM, codes::APPEND_UNCONFIRMED] {
             let decision = retry(&json!({"status":502,"body":{"error":{"code":code}}}));
             assert_eq!(decision["action"], "stop");
         }

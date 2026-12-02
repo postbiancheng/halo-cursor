@@ -1,10 +1,12 @@
 mod auth;
 mod chat;
 mod client;
+mod codes;
 mod config;
 mod errors;
 mod models;
 mod proto;
+mod proto_fields;
 mod stream;
 mod usage;
 

@@ -288,11 +288,14 @@ impl UsageState {
     /// later update are retained; present counters are replaced.
     pub fn update(&mut self, fields: &[Field], shift: u32) {
         for (number, count) in [
-            (1, &mut self.input),
-            (2, &mut self.output),
-            (3, &mut self.cache_read),
-            (4, &mut self.cache_write),
-            (5, &mut self.reasoning),
+            (super::proto_fields::USAGE_INPUT, &mut self.input),
+            (super::proto_fields::USAGE_OUTPUT, &mut self.output),
+            (super::proto_fields::USAGE_CACHE_READ, &mut self.cache_read),
+            (
+                super::proto_fields::USAGE_CACHE_WRITE,
+                &mut self.cache_write,
+            ),
+            (super::proto_fields::USAGE_REASONING, &mut self.reasoning),
         ] {
             if let Some(field) = proto::field(fields, number + shift) {
                 *count = field.n;
@@ -315,7 +318,8 @@ impl UsageState {
     }
 
     pub fn prompt(&self) -> u64 {
-        self.input.max(self.cache_read.saturating_add(self.cache_write))
+        self.input
+            .max(self.cache_read.saturating_add(self.cache_write))
     }
     /// OpenAI-shaped usage payload for the final chunk.
     pub fn openai(&self) -> Value {
@@ -391,9 +395,9 @@ pub fn decide_end(
     match end {
         StreamEnd::EndFrame => {
             if batch.incomplete() {
-                EndDecision::Fail("cursor_tool_batch_incomplete")
+                EndDecision::Fail(super::codes::TOOL_BATCH_INCOMPLETE)
             } else if !attempt.produced_output() && !batch.has_tools() {
-                EndDecision::Fail("cursor_empty_reply")
+                EndDecision::Fail(super::codes::EMPTY_REPLY)
             } else if batch.has_tools() {
                 EndDecision::FinishTools
             } else {
@@ -401,25 +405,25 @@ pub fn decide_end(
             }
         }
         StreamEnd::ToolBatchReady => EndDecision::FinishTools,
-        StreamEnd::Cancelled => EndDecision::Fail("cursor_cancelled"),
+        StreamEnd::Cancelled => EndDecision::Fail(super::codes::CANCELLED),
         StreamEnd::TurnEndedNoFrame => {
             // The upstream said the turn is over but the frames did not form a
             // clean finish. Never synthesize a [DONE] to hide this.
             if conv.tools_started {
-                EndDecision::Fail("cursor_stream_eof")
+                EndDecision::Fail(super::codes::STREAM_EOF)
             } else if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
             } else {
-                EndDecision::Fail("cursor_partial_stream")
+                EndDecision::Fail(super::codes::PARTIAL_STREAM)
             }
         }
         StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
             if conv.tools_started {
-                EndDecision::Fail("cursor_partial_stream")
+                EndDecision::Fail(super::codes::PARTIAL_STREAM)
             } else if can_recover(conv, attempt, batch, recovery, timeouts) {
                 EndDecision::Continue
             } else {
-                EndDecision::Fail("cursor_partial_stream")
+                EndDecision::Fail(super::codes::PARTIAL_STREAM)
             }
         }
         StreamEnd::EofPartialFrame => {
@@ -429,19 +433,19 @@ pub fn decide_end(
                 if recovery.attempts < timeouts.max_attempts {
                     EndDecision::Continue
                 } else {
-                    EndDecision::Fail("cursor_stream_eof")
+                    EndDecision::Fail(super::codes::STREAM_EOF)
                 }
             } else {
-                EndDecision::Fail("cursor_stream_eof")
+                EndDecision::Fail(super::codes::STREAM_EOF)
             }
         }
-        StreamEnd::TransportError => EndDecision::Fail("cursor_stream_error"),
-        StreamEnd::FirstOutputTimeout => EndDecision::Fail("cursor_first_output_timeout"),
+        StreamEnd::TransportError => EndDecision::Fail(super::codes::STREAM_ERROR),
+        StreamEnd::FirstOutputTimeout => EndDecision::Fail(super::codes::FIRST_OUTPUT_TIMEOUT),
         StreamEnd::StreamIdle => {
             if !conv.tools_started && attempt.produced_output() && recovery.can_continue(timeouts) {
                 EndDecision::Continue
             } else {
-                EndDecision::Fail("cursor_stream_idle")
+                EndDecision::Fail(super::codes::STREAM_IDLE)
             }
         }
     }
@@ -500,18 +504,29 @@ impl Timeouts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codes;
 
     fn timeouts() -> Timeouts {
         Timeouts::production()
     }
 
-    fn recovered() -> (ConversationState, AttemptState, ToolCallState, RecoveryState) {
+    fn recovered() -> (
+        ConversationState,
+        AttemptState,
+        ToolCallState,
+        RecoveryState,
+    ) {
         let mut conv = ConversationState::default();
         conv.text.push_str("hi");
         let mut attempt = AttemptState::new(0);
         attempt.wrote = true;
         attempt.last_activity = 0;
-        (conv, attempt, ToolCallState::default(), RecoveryState::new(1024))
+        (
+            conv,
+            attempt,
+            ToolCallState::default(),
+            RecoveryState::new(1024),
+        )
     }
 
     #[test]
@@ -533,7 +548,14 @@ mod tests {
     fn eof_after_output_with_budget_continues() {
         let (conv, attempt, batch, recovery) = recovered();
         assert_eq!(
-            decide_end(StreamEnd::EofCompleteFrames, &conv, &attempt, &batch, &recovery, &timeouts()),
+            decide_end(
+                StreamEnd::EofCompleteFrames,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
             EndDecision::Continue
         );
 
@@ -541,8 +563,15 @@ mod tests {
         let mut recovery = RecoveryState::new(1024);
         recovery.continues = timeouts().max_continues;
         assert_eq!(
-            decide_end(StreamEnd::EofCompleteFrames, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_partial_stream")
+            decide_end(
+                StreamEnd::EofCompleteFrames,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -571,7 +600,7 @@ mod tests {
                 &recovery,
                 &Timeouts::production()
             ),
-            EndDecision::Fail("cursor_partial_stream")
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -580,8 +609,15 @@ mod tests {
         let (mut conv, attempt, batch, recovery) = recovered();
         conv.tools_started = true;
         assert_eq!(
-            decide_end(StreamEnd::TransportCut, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_partial_stream")
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -593,8 +629,15 @@ mod tests {
         let batch = ToolCallState::default();
         let recovery = RecoveryState::new(1024);
         assert_eq!(
-            decide_end(StreamEnd::TransportCut, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_partial_stream")
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 
@@ -602,8 +645,15 @@ mod tests {
     fn partial_frame_eof_is_a_protocol_error_once_output_exists() {
         let (conv, attempt, batch, recovery) = recovered();
         assert_eq!(
-            decide_end(StreamEnd::EofPartialFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_stream_eof")
+            decide_end(
+                StreamEnd::EofPartialFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::STREAM_EOF)
         );
     }
 
@@ -616,7 +666,14 @@ mod tests {
         batch.emitted.insert("call_1".into());
         let recovery = RecoveryState::new(1024);
         assert_eq!(
-            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
             EndDecision::FinishTools
         );
     }
@@ -628,8 +685,15 @@ mod tests {
         let batch = ToolCallState::default();
         let recovery = RecoveryState::new(1024);
         assert_eq!(
-            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_empty_reply")
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::EMPTY_REPLY)
         );
     }
 
@@ -645,8 +709,15 @@ mod tests {
         batch.emitted.insert("call_1".into());
         let recovery = RecoveryState::new(1024);
         assert_eq!(
-            decide_end(StreamEnd::EndFrame, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_tool_batch_incomplete")
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::TOOL_BATCH_INCOMPLETE)
         );
     }
 
@@ -654,7 +725,14 @@ mod tests {
     fn stream_idle_after_output_may_continue_within_budget() {
         let (conv, attempt, batch, recovery) = recovered();
         assert_eq!(
-            decide_end(StreamEnd::StreamIdle, &conv, &attempt, &batch, &recovery, &timeouts()),
+            decide_end(
+                StreamEnd::StreamIdle,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
             EndDecision::Continue
         );
     }
@@ -663,8 +741,15 @@ mod tests {
     fn cancellation_is_never_turned_into_a_success() {
         let (conv, attempt, batch, recovery) = recovered();
         assert_eq!(
-            decide_end(StreamEnd::Cancelled, &conv, &attempt, &batch, &recovery, &timeouts()),
-            EndDecision::Fail("cursor_cancelled")
+            decide_end(
+                StreamEnd::Cancelled,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::CANCELLED)
         );
     }
 
@@ -749,7 +834,7 @@ mod tests {
                 &recovery,
                 &timeouts()
             ),
-            EndDecision::Fail("cursor_partial_stream")
+            EndDecision::Fail(codes::PARTIAL_STREAM)
         );
     }
 }

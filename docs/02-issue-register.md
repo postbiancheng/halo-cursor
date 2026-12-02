@@ -112,6 +112,7 @@ if !decoder.has_partial_frame() && batch.quiet_without_count(idle) {
 ## 四、协议层（需求 7.x）
 
 ### P1-14 proto 字段号全为魔法数字
+**状态**：`FIXED`（阶段四）。新建 `src/proto_fields.rs`（143 行），按消息分组定义具名常量；`src/chat.rs`、`src/stream.rs` 中所有裸字段号已替换，grep 确认无残留。
 - **证据**：`src/chat.rs:262-270`、`src/chat.rs:305-317`、`src/chat.rs:337-375`、`src/chat.rs:1085-1200`，以及 `src/proto.rs` 全文
 - **问题**：字段号散落在十余处调用点，无语义命名。改一个字段需要全文搜数字，极易改错且无法审阅。
 - **需求条款**：7.1「proto 字段号集中管理」
@@ -168,6 +169,7 @@ Err(error) if !max_mode && !out.started
 - **修法**：为每个可选接口记录失败状态，并在报告里输出 `partial: true` 与明细。
 
 ### P1-21 13 类错误码未建立统一映射
+**状态**：`FIXED`（阶段四）。新建 `src/codes.rs`：13 类分类常量 + 21 个错误码常量 + `category()`/`canonical()`/`for_kind()` 三个映射函数 + 5 个单测。`chat.rs`、`stream.rs`、`errors.rs` 全部改用常量，代码内无 `"cursor_*"` 字面量（`codes.rs` 的定义除外）。
 - **证据**：`src/errors.rs` 全文件（现有 11 类 kind）
 - **问题**：现有分类是 `partial_stream / append_unconfirmed / plugin_resource_limit / token_expired / client_version / quota_limited / rate_limited / capacity / content_blocked / request_invalid / fatal` 共 11 类，缺少需求点名的若干类（如用户取消、工具批次异常、协议错误），且错误码字符串散落在各模块（`cursor_partial_stream`、`cursor_stream_eof`、`cursor_append_unconfirmed`、`cursor_first_output_timeout`、`cursor_stream_idle`、`cursor_tool_batch_incomplete`、`cursor_empty_reply`、`cursor_connect_protocol`、`cursor_max_mode_required`）无集中定义。
 - **需求条款**：十一
@@ -205,7 +207,7 @@ Err(error) if !max_mode && !out.started
 | --- | --- |
 | 二·流式状态 | P0-01, P0-02, P1-03, P1-04, P1-05, P0-22（chat 部分） |
 | 三·续接与工具 | P0-06, P0-07, P1-08, P1-09, P0-10, P0-11, P1-12, P2-13（均已完成） |
-| 四·协议模型认证用量 | P1-14, P2-15, P1-16, P0-17, P1-18, P1-19, P1-20, P1-21 |
+| 四·协议模型认证用量 | P1-14 ✅, P2-15, P1-16, P0-17 ✅, P1-18, P1-19, P1-20, P1-21 ✅ |
 | 五·资源与日志 | P2-23 |
 | 六·工程结构与回归 | P0-22（补全）、集成测试 |
 | 七·文档与发布 | CHANGELOG / 安装包 / SHA256 |
