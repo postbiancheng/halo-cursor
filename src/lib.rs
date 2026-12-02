@@ -162,13 +162,16 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "login.poll" => auth::poll(),
         "login.cancel" => auth::cancel(),
         "reasoning_patch" => Ok(json!({"kind":"none"})),
-        "classify" => Ok(errors::classify(
+        // The host deserialises this result into RawClassification, whose `kind`
+        // is a strict four-variant enum; host_view keeps the envelope inside it
+        // and carries the precise kind in the message instead.
+        "classify" => Ok(errors::host_view(&errors::classify(
             params["status"]
                 .as_u64()
                 .and_then(|value| u16::try_from(value).ok())
                 .unwrap_or(502),
             &params["body"],
-        )),
+        ))),
         "error.policy" => Ok(errors::policy(
             params["status"]
                 .as_u64()

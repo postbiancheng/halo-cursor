@@ -156,8 +156,13 @@ pub enum EndDecision {
     Finish,
     /// Finish with finish_reason=tool_calls.
     FinishTools,
-    /// Open a new generation-level continuation.
+    /// Open a new generation-level continuation of text already streamed.
     Continue,
+    /// Re-run the same request because the failed attempt reached the caller
+    /// with nothing at all: no text, no tool call, no tool result. This is not a
+    /// continuation (there is nothing to resume and nothing to duplicate), so it
+    /// is bounded by the attempt budget instead of the continuation budget.
+    Restart,
     /// Fail the request with the given code.
     Fail(&'static str),
 }
@@ -575,7 +580,14 @@ pub fn decide_end(
             }
         }
         StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
-            if let Some(failure) = tool_turn_failure(conv, batch) {
+            // A cut that carried no payload at all is a cold restart, not a
+            // continuation: the caller holds nothing that a replay could
+            // duplicate. Measured upstream: a cursor/auto connection is closed by
+            // the peer after ~30 s (docs/10), so a slow first token used to end a
+            // whole request with a 502 even though nothing had been streamed.
+            if silent_restart(conv, attempt, batch) && recovery.attempts < timeouts.max_attempts {
+                EndDecision::Restart
+            } else if let Some(failure) = tool_turn_failure(conv, batch) {
                 failure
             } else if !attempt.produced_output() && !conv.has_output() {
                 EndDecision::Fail(super::codes::STREAM_EOF)
@@ -588,11 +600,10 @@ pub fn decide_end(
         StreamEnd::EofPartialFrame => {
             // A half frame is a protocol violation, not a clean cut: recover only
             // when nothing was produced, so we do not append a truncated payload.
-            let untouched = !attempt.produced_output() && !conv.has_output();
-            if let Some(failure) = tool_turn_failure(conv, batch) {
+            if silent_restart(conv, attempt, batch) && recovery.attempts < timeouts.max_attempts {
+                EndDecision::Restart
+            } else if let Some(failure) = tool_turn_failure(conv, batch) {
                 failure
-            } else if untouched && recovery.attempts < timeouts.max_attempts {
-                EndDecision::Continue
             } else if attempt.produced_output() {
                 EndDecision::Fail(super::codes::PARTIAL_STREAM)
             } else {
@@ -617,6 +628,28 @@ pub fn decide_end(
             }
         }
     }
+}
+/// True when the attempt ended before any answer reached the caller: no text and
+/// no tool call.
+///
+/// The tool-batch fields are checked against what was *emitted* rather than
+/// what was observed: an upstream that was cut while still composing a tool call
+/// leaves `observed`/`started` set but never handed the caller a call, so a
+/// replay cannot duplicate a tool interaction.
+///
+/// Reasoning alone does not block a restart. A long reasoning phase is exactly
+/// what a coding agent produces before its first tool call, and the upstream peer
+/// closes the connection after ~30 s: treating "thought but not yet answered" as
+/// unrecoverable failed every slow tool turn with cursor_tool_calls_unavailable
+/// (real single-tool turn, 2026-12-02). The cost is that the caller may see the
+/// second attempt reason again, which is why this stays a *restart*: no text is
+/// replayed, `continues` stays 0, and the attempt budget bounds the repeats.
+fn silent_restart(conv: &ConversationState, attempt: &AttemptState, batch: &ToolCallState) -> bool {
+    !attempt.wrote
+        && conv.text.is_empty()
+        && !conv.tools_started
+        && batch.emitted.is_empty()
+        && batch.answered == 0
 }
 /// A turn that entered tool semantics can never be treated as an ordinary cut:
 /// the caller either already holds tool calls (`partial_stream`) or asked for a
@@ -817,12 +850,17 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_only_cut_is_not_continued_by_default() {
+    fn reasoning_only_cut_is_never_continued_and_is_bounded_when_restarted() {
+        // Requirement 4: a thought without an answer is not resumed with the
+        // continuation prompt. It may be replayed instead (see `silent_restart`),
+        // and that replay is bounded by the attempt budget.
         let conv = ConversationState::default();
         let mut attempt = AttemptState::new(0);
         attempt.reasoned = true;
         let batch = ToolCallState::default();
-        let recovery = RecoveryState::new(1024);
+        let timeouts = timeouts();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
         assert_eq!(
             decide_end(
                 StreamEnd::TransportCut,
@@ -830,7 +868,19 @@ mod tests {
                 &attempt,
                 &batch,
                 &recovery,
-                &timeouts()
+                &timeouts
+            ),
+            EndDecision::Restart
+        );
+        recovery.attempts = timeouts.max_attempts;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts
             ),
             EndDecision::Fail(codes::PARTIAL_STREAM)
         );
@@ -958,6 +1008,148 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_cut_before_any_output_restarts_within_the_attempt_budget() {
+        // Measured upstream: the peer closes a cursor/auto connection after ~30 s
+        // (docs/10). A slow first token therefore died as a 502 even though the
+        // caller had received nothing at all. Nothing was streamed, so a replay
+        // cannot duplicate anything: it is a restart, not a continuation.
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState::default();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Restart
+        );
+    }
+
+    #[test]
+    fn a_composed_but_unsent_tool_call_may_still_restart() {
+        // The upstream was cut while composing a tool call: it observed a batch and
+        // started writing it, but no call reached the caller. Refusing outright here
+        // failed a real single-tool turn at 30 s (tool suite, 2026-12-02).
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let mut batch = ToolCallState {
+            observed: true,
+            expected: 1,
+            ..Default::default()
+        };
+        batch.started.insert("call_1".to_string());
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        assert!(batch.touched());
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Restart
+        );
+    }
+
+    #[test]
+    fn a_reasoning_only_cut_may_restart_but_never_continue() {
+        // The caller saw thinking but no answer and no tool call. A continuation
+        // would replay the transcript against a half-thought turn (requirement 4
+        // forbids it), while a restart asks for the same turn again and cannot
+        // duplicate an answer that never existed.
+        let conv = ConversationState {
+            reasoning: "想一想".into(),
+            ..Default::default()
+        };
+        let mut attempt = AttemptState::new(0);
+        attempt.reasoned = true;
+        let batch = ToolCallState::default();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Restart
+        );
+    }
+    #[test]
+    fn a_cut_that_reached_the_caller_never_restarts() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let batch = ToolCallState::default();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        // Text already reached the caller, so the attempt materialised something:
+        // that is a continuation decision, not a silent replay.
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Continue
+        );
+        // And once an emitted tool call exists, the same cut is terminal.
+        let mut batch = ToolCallState {
+            observed: true,
+            expected: 1,
+            ..Default::default()
+        };
+        batch.emitted.insert("call_1".into());
+        let attempt = AttemptState::new(0);
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
+        );
+    }
+
+    #[test]
+    fn restarts_stop_at_the_attempt_budget() {
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState::default();
+        let timeouts = timeouts();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = timeouts.max_attempts;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts
+            ),
+            EndDecision::Fail(codes::STREAM_EOF)
+        );
+    }
     #[test]
     fn cancellation_is_never_turned_into_a_success() {
         let (conv, attempt, batch, recovery) = recovered();

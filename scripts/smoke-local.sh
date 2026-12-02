@@ -8,6 +8,13 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 export HALO_CURSOR_EXPECTED_VERSION="${HALO_CURSOR_EXPECTED_VERSION:-$VERSION}"
 export AGENT2API_HOST="${AGENT2API_HOST:-http://127.0.0.1:3065}"
 
+# Requirement 4 (0.2.x plan): the smoke run has two long-stream sections.
+#   native       -- continuation disabled, must arrive on one upstream connection
+#   continuation -- continuation enabled, reports whether one was needed
+# Durations are seconds of measured content span for the native section.
+export HALO_CURSOR_NATIVE_DURATIONS="${HALO_CURSOR_NATIVE_DURATIONS:-40 60 120 300}"
+export HALO_CURSOR_CONTINUATION_SECONDS="${HALO_CURSOR_CONTINUATION_SECONDS:-40}"
+
 python3 - <<'PY'
 import http.client, json, os, pathlib, sys, time, urllib.error, urllib.request
 
@@ -16,6 +23,8 @@ EXPECT = os.environ["HALO_CURSOR_EXPECTED_VERSION"]
 PROVIDER = "halo-cursor"
 PACK = "agent2api-wasm-halo-cursor"
 CHAT_MODEL = os.environ.get("HALO_CURSOR_SMOKE_MODEL", "cursor/auto")
+NATIVE_DURATIONS = [float(item) for item in os.environ["HALO_CURSOR_NATIVE_DURATIONS"].split()]
+CONTINUATION_SECONDS = float(os.environ["HALO_CURSOR_CONTINUATION_SECONDS"])
 
 key = os.environ.get("AGENT2API_API_KEY")
 cfg = pathlib.Path.home() / ".agent2api" / "config.json"
@@ -39,8 +48,8 @@ if not key:
     )
     raise SystemExit(2)
 
-# Distinctive UA so request logs are attributable (Host may still show 未知客户端
-# unless the catalog knows cursor-agent).
+# Distinctive UA so request logs are attributable (Host may still show unknown
+# client unless the catalog knows cursor-agent).
 CLIENT_UA = os.environ.get(
     "HALO_CURSOR_SMOKE_UA",
     f"cursor-agent/2026.09.26 (Halo-Cursor-smoke-{os.getpid()}; darwin)",
@@ -51,15 +60,20 @@ H = {
     "User-Agent": CLIENT_UA,
 }
 
+SUMMARY = []
 
-def call(method, path, body=None, timeout=120, stream=False):
+
+def call(method, path, body=None, timeout=120, stream=False, strict=True):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(f"{HOST}{path}", data=data, headers=H, method=method)
     started = time.monotonic()
+    # Filled in place by read_sse so a stream that fails mid-flight still reports
+    # how far it got. The native long-stream section needs that evidence.
+    partial = {}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if stream:
-                return resp.status, read_sse(resp, started)
+                return resp.status, read_sse(resp, started, partial)
             raw = resp.read().decode()
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
@@ -70,11 +84,15 @@ def call(method, path, body=None, timeout=120, stream=False):
             payload = raw
         return err.code, payload
     except (http.client.HTTPException, OSError, ValueError) as err:
-        fail(f"{method} {path}: {err}")
+        if strict:
+            fail(f"{method} {path}: {err}")
+        partial["error"] = str(err)
+        return 0, partial
 
 
-def read_sse(response, started):
-    outcome = {"chars": 0, "events": 0, "first_content": None, "finish": None, "done": False}
+def read_sse(response, started, outcome=None):
+    outcome = {} if outcome is None else outcome
+    outcome.update({"chars": 0, "events": 0, "first_content": None, "finish": None, "done": False})
     data = []
     event = ""
     last_content = None
@@ -90,6 +108,13 @@ def read_sse(response, started):
             )
             last_progress = now
         line = raw.decode("utf-8").rstrip("\r\n")
+        # The plugin ends every request with one SSE comment carrying its own
+        # diagnostics record; a comment is inert for OpenAI clients.
+        if line.startswith(": halo-cursor-diagnostics "):
+            outcome["diagnostics"] = json.loads(line.split("diagnostics ", 1)[1])
+            continue
+        if line.startswith(":"):
+            continue
         if line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
         elif line.startswith("event:"):
@@ -132,6 +157,9 @@ def read_sse(response, started):
                         outcome["first_content"] = last_content
                     outcome["chars"] += len(text)
                     outcome["events"] += 1
+                    # Tracked per delta, so a cut that raises still reports how
+                    # long the upstream actually streamed content.
+                    outcome["content_span"] = last_content - outcome["first_content"]
                 if finish:
                     if outcome["finish"] is not None:
                         raise ValueError("repeated finish_reason")
@@ -150,6 +178,13 @@ def ok(msg):
     print(f"OK: {msg}")
 
 
+def warn(msg):
+    print(f"WARN: {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Preflight: the installed pack must be the build under test and be ready.
+# ---------------------------------------------------------------------------
 status, plugins = call("GET", "/api/plugins")
 if status != 200:
     fail(f"plugins HTTP {status}: {plugins}")
@@ -224,6 +259,65 @@ if not account:
 account_id = account["id"]
 ok(f"enabled {PROVIDER} account found")
 
+
+# ---------------------------------------------------------------------------
+# Settings: the native section must run with generation-level continuation
+# turned off, so a repaired cut cannot be mistaken for one healthy connection.
+# ---------------------------------------------------------------------------
+def settings_row():
+    status, body = call("GET", "/api/plugins/provider-settings")
+    if status != 200:
+        fail(f"provider-settings HTTP {status}: {body}")
+    data = body.get("data") or body
+    row = next(
+        (item for item in data.get("settings") or [] if item.get("provider") == PROVIDER),
+        None,
+    )
+    if not row:
+        fail(f"provider-settings has no {PROVIDER} row")
+    return row
+
+
+def set_setting(key_name, value, expect):
+    row = settings_row()
+    status, body = call(
+        "PATCH",
+        "/api/plugins/provider-settings",
+        {"provider": PROVIDER, "revision": row["revision"], "values": {key_name: value}},
+    )
+    if status != 200:
+        fail(f"PATCH provider-settings HTTP {status}: {str(body)[:300]}")
+    after = settings_row()
+    effective = (after.get("effective") or {}).get(key_name)
+    if effective != expect:
+        fail(f"setting {key_name} want {expect!r} got {effective!r}")
+    return effective
+
+
+# ---------------------------------------------------------------------------
+# Usage snapshot (quota accounting only). The request diagnostics do NOT travel
+# here: host session storage is not shared between two dispatches, so a later
+# usage.query only ever sees its own (empty) ring. Each request publishes its
+# record as an SSE comment instead, which read_sse() picks up (see C-09).
+# ---------------------------------------------------------------------------
+def usage_row():
+    status, snap = call("GET", "/api/accounts/usage/snapshot")
+    if status != 200:
+        return {}, {}
+    data = snap.get("data") or snap
+    results = data.get("results") or []
+    if isinstance(results, dict):
+        row = results.get(account_id) or {}
+    else:
+        row = next((item for item in results if item.get("id") == account_id), {}) or {}
+    usage = row.get("usage") if isinstance(row.get("usage"), dict) else row
+    return row, (usage if isinstance(usage, dict) else row)
+
+
+
+
+usage_ok = False
+last = None
 status, usage_start = call(
     "POST",
     "/api/accounts/usage/start",
@@ -232,8 +326,6 @@ status, usage_start = call(
 if status != 200:
     fail(f"usage.start HTTP {status}: {usage_start}")
 
-usage_ok = False
-last = None
 for _ in range(40):
     status, snap = call("GET", "/api/accounts/usage/snapshot")
     if status != 200:
@@ -266,9 +358,14 @@ ok(
     f"usage available={last.get('available')} windows={len(last.get('windows') or [])} "
     f"credits={bool(last.get('credits'))}"
 )
+# The diagnostics channel is asserted on the first real request below, because it
+# rides on that request's own stream.
 
 
-def chat(prompt, timeout):
+# ---------------------------------------------------------------------------
+# Chat helpers.
+# ---------------------------------------------------------------------------
+def chat(prompt, timeout, strict=True):
     status, outcome = call(
         "POST",
         "/v1/chat/completions",
@@ -280,15 +377,23 @@ def chat(prompt, timeout):
         },
         timeout=timeout,
         stream=True,
+        strict=strict,
     )
-    if status != 200:
-        fail(f"chat HTTP {status}: {outcome}")
-    if not outcome["done"] or outcome["finish"] not in {"stop", "length"} or not outcome["chars"]:
+    healthy = (
+        status == 200
+        and outcome.get("done")
+        and outcome.get("finish") in {"stop", "length"}
+        and outcome.get("chars")
+    )
+    if not healthy and strict:
+        if status != 200:
+            fail(f"chat HTTP {status}: {outcome}")
         fail(f"incomplete chat stream: {outcome}")
     return outcome
 
 
-def expect_halo_route(started_at):
+def host_entry(started_at, strict=True):
+    """The host's own record of one request, including its retry count."""
     deadline = time.monotonic() + 30
     last_entries = []
     while time.monotonic() < deadline:
@@ -311,20 +416,23 @@ def expect_halo_route(started_at):
             None,
         )
         if recent:
-            # 统计条目先创建后补状态：status 为 0/None 表示仍在收尾，继续轮询到截止时间。
+            # Statistics rows are created before they are finalised: status 0/None
+            # means the host is still finishing, so keep polling until the deadline.
             if recent.get("status") in (0, None):
                 time.sleep(0.5)
                 continue
             if recent.get("providerLabel") != "Halo Cursor" or recent.get("status") != 200:
-                fail(
-                    f"smoke halo-cursor request status={recent.get('status')!r} "
-                    f"label={recent.get('providerLabel')!r}"
-                )
+                if strict:
+                    fail(
+                        f"smoke halo-cursor request status={recent.get('status')!r} "
+                        f"label={recent.get('providerLabel')!r}"
+                    )
+                return recent
             client = (recent.get("client") or "").lower()
             client_label = recent.get("clientLabel") or ""
             if client != "cursor" and "cursor" not in client_label.lower():
                 fail(f"client not matched as Cursor: {client!r} / {client_label!r}")
-            return
+            return recent
         time.sleep(0.5)
     summary = [
         f"{item.get('provider')}:{item.get('status')}:{item.get('model')}"
@@ -333,35 +441,170 @@ def expect_halo_route(started_at):
     fail(f"{CHAT_MODEL} did not route to the selected Halo Cursor account; seen={summary}")
 
 
+def record_of(outcome):
+    """The diagnostics record the request itself carried, or a hard failure."""
+    record = outcome.get("diagnostics")
+    if not isinstance(record, dict):
+        fail("the request stream carried no halo-cursor diagnostics comment")
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Short request.
+# ---------------------------------------------------------------------------
 chat_started_at = int(time.time() * 1000)
 short = chat("只回：ready", timeout=180)
-expect_halo_route(chat_started_at)
+short_entry = host_entry(chat_started_at)
 ok(f"short {CHAT_MODEL} chat, TTFT={short['first_content']:.2f}s, {short['events']} content deltas")
+if short_entry.get("attempts", 1) != 1:
+    fail(f"host retried the short request {short_entry.get('attempts')} times")
+ok("short request had no host-side retry")
+short_record = record_of(short)
+if short_record.get("attempts") != 1 or short_record.get("continues") != 0:
+    fail(f"short request diagnostics: {short_record}")
+if short_record.get("outcome") != "finished" or short_record.get("partial"):
+    fail(f"short request did not finish cleanly: {short_record}")
+ok(
+    f"wire diagnostics: attempts={short_record['attempts']} continues={short_record['continues']} "
+    f"endReason={short_record['endReason']!r} headMs={short_record.get('headMs')}"
+)
 
-# Measure the active output span of one client SSE response.
-long_seconds = float(os.environ.get("HALO_CURSOR_AUTO_LONG_SECONDS", "40"))
-if not 0 < long_seconds < float("inf"):
-    fail("HALO_CURSOR_AUTO_LONG_SECONDS must be finite and positive")
-long_started_at = int(time.time() * 1000)
-# 目标长度按测试时长估算；明确要求收尾，避免“至少”导致无界生成。
-target_chars = max(1200, int(long_seconds * 90))
-outcome = chat(
+
+# ---------------------------------------------------------------------------
+# Native long stream: continuation disabled, one upstream connection expected.
+# ---------------------------------------------------------------------------
+print("\n=== native long stream (continuation disabled) ===")
+set_setting("maxStreamContinues", 0, 0)
+ok("maxStreamContinues=0 for the native section")
+
+target_chars = max(1200, int(max(NATIVE_DURATIONS) * 90))
+prompt = (
     f"用中文写一篇约{target_chars}字的文章，主题是流式 API 的可靠性："
     "覆盖请求验证、首包、分帧、心跳、结束事件与超时，分小节展开；"
-    "写到目标篇幅附近后立即总结并结束，不要续写额外章节。",
-    timeout=max(360, int(long_seconds) + 300),
+    "写到目标篇幅附近后立即总结并结束，不要续写额外章节。"
 )
-expect_halo_route(long_started_at)
-elapsed = outcome["content_span"]
-if elapsed < long_seconds or outcome["events"] < 2:
-    fail(
-        f"{CHAT_MODEL} long chat only reached {elapsed:.1f}s in one stream "
-        f"(need >={long_seconds:.0f}s, events={outcome['events']})"
+native_failures = []
+native_unmet = []
+for target in NATIVE_DURATIONS:
+    print(f"\n-- native target {target:.0f}s --")
+    started_at = int(time.time() * 1000)
+    outcome = chat(prompt, timeout=max(360, int(target) + 420), strict=False)
+    entry = host_entry(started_at, strict=False)
+    record = record_of(outcome)
+    span = outcome.get("content_span", 0.0)
+    error = outcome.get("error")
+    healthy = (
+        not error
+        and bool(outcome.get("done"))
+        and outcome.get("finish") in {"stop", "length"}
+        and bool(outcome.get("chars"))
     )
-ok(
-    f"{CHAT_MODEL} long chat: {elapsed:.1f}s one stream, "
-    f"{outcome['events']} content deltas, {outcome['chars']} chars"
-)
+    print(
+        f"   client span {span:.1f}s, {outcome.get('events', 0)} deltas, "
+        f"{outcome.get('chars', 0)} chars, healthy={healthy}; "
+        f"plugin attempts={record.get('attempts')} continues={record.get('continues')} "
+        f"endReason={record.get('endReason')!r}; host attempts={entry.get('attempts')}"
+    )
+    if record.get("attempts") != 1:
+        native_failures.append(
+            f"{target:.0f}s: plugin opened {record.get('attempts')} upstream attempts"
+        )
+        continue
+    if record.get("continues") != 0:
+        native_failures.append(
+            f"{target:.0f}s: {record.get('continues')} continuation(s) - the client stream "
+            "was repaired, not served by one connection"
+        )
+        continue
+    if entry.get("attempts", 1) != 1:
+        native_failures.append(
+            f"{target:.0f}s: host retried the request {entry.get('attempts')} times"
+        )
+        continue
+    if healthy:
+        if record.get("partial"):
+            native_failures.append(f"{target:.0f}s: plugin recorded a partial reply")
+            continue
+        if span < target:
+            # The model can simply finish early. That is an unmet target, not a
+            # transport failure, and it must not be reported as a healthy long run.
+            SUMMARY.append(("native", f"{target:.0f}s", f"UNMET {span:.1f}s", record, entry))
+            warn(
+                f"native {target:.0f}s target not reached: the model ended after {span:.1f}s "
+                f"(finish={outcome.get('finish')}, deltas={outcome.get('events', 0)}) - "
+                "counted as unmet, not as a transport failure"
+            )
+            continue
+        SUMMARY.append(("native", f"{target:.0f}s", f"PASS {span:.1f}s", record, entry))
+        ok(f"native {target:.0f}s target reached on one upstream connection ({span:.1f}s)")
+        continue
+    # Not healthy. One attempt and zero continuations means the plugin did its
+    # job and the upstream ended the connection; that is an unmet target caused
+    # by the third-party connection lifetime, and it must never be reported as a
+    # plugin fix or as a healthy native long stream.
+    reason = error or f"finish={outcome.get('finish')!r}"
+    native_unmet.append(f"{target:.0f}s (endReason={record.get('endReason')!r}, span {span:.1f}s)")
+    SUMMARY.append(("native", f"{target:.0f}s", f"CUT {span:.1f}s", record, entry))
+    warn(
+        f"native {target:.0f}s target NOT reached: the upstream ended the single "
+        f"connection after {span:.1f}s of output ({reason}); one upstream attempt, no "
+        "continuation and no plugin timeout, so this is the third-party connection "
+        "lifetime, not a plugin defect"
+    )
 
-print("SMOKE PASS")
+if native_failures:
+    fail("native long stream: " + "; ".join(native_failures))
+ok("native long stream: every target used one upstream attempt and no continuation")
+
+
+# ---------------------------------------------------------------------------
+# Generation-level continuation: enabled, and reported honestly.
+# ---------------------------------------------------------------------------
+print("\n=== generation-level continuation (enabled) ===")
+set_setting("maxStreamContinues", 2, 2)
+ok("maxStreamContinues=2 for the continuation section")
+started_at = int(time.time() * 1000)
+outcome = chat(prompt, timeout=max(420, int(CONTINUATION_SECONDS) + 420), strict=False)
+entry = host_entry(started_at, strict=False)
+record = record_of(outcome)
+continues = record.get("continues") or 0
+span = outcome.get("content_span", 0.0)
+print(
+    f"   client span {span:.1f}s, {outcome['events']} deltas; plugin attempts="
+    f"{record.get('attempts')} continues={continues} endReason={record.get('endReason')!r}"
+)
+if record.get("partial"):
+    fail("continuation section produced a partial reply")
+if continues == 0:
+    warn(
+        "no continuation was needed in this run, so real-environment recovery was NOT "
+        "exercised; the deterministic cover is tests/forward-wasm.mjs (EOF continuation, "
+        "transport cut, stream idle, tool-batch semantics)"
+    )
+    SUMMARY.append(("continuation", "enabled", "not-needed", record, entry))
+else:
+    ok(
+        f"a real cut was repaired by {continues} generation-level continuation(s); "
+        f"attempts={record.get('attempts')} endReason={record.get('endReason')!r}"
+    )
+    SUMMARY.append(("continuation", "enabled", f"repaired x{continues}", record, entry))
+
+print("\n=== summary ===")
+for section, target, verdict, record, entry in SUMMARY:
+    print(
+        f"{section:<13} {target:<8} {verdict:<14} plugin attempts={record.get('attempts')} "
+        f"continues={record.get('continues')} heartbeats={record.get('heartbeats')} "
+        f"endReason={record.get('endReason')!r} host attempts={entry.get('attempts')}"
+    )
+if native_unmet:
+    print(
+        "\nSMOKE INCOMPLETE: native single-connection long stream is NOT verified for "
+        + ", ".join(native_unmet)
+        + ". The upstream closed each connection first; the plugin itself opened one "
+        "attempt with no continuation and no plugin-side timeout. Every other section "
+        "passed.",
+        file=sys.stderr,
+    )
+    raise SystemExit(3)
+print("\nSMOKE PASS")
 PY

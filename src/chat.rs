@@ -618,8 +618,7 @@ impl StreamOut<'_> {
             json!({}),
             json!(if tools { "tool_calls" } else { "stop" }),
             Some(self.usage.openai()),
-        )?;
-        sdk::stream_bytes(b"data: [DONE]\n\n")
+        )
     }
 
     fn emit(&mut self, delta: Value, finish: Value, usage: Option<Value>) -> Result<()> {
@@ -676,6 +675,9 @@ enum AttemptEnd {
     Finished,
     /// The attempt produced visible text and may be continued.
     Continue(Option<UsageState>, Option<String>),
+    /// The attempt died before reaching the caller, so the same request is
+    /// replayed unchanged (no transcript is folded back).
+    Restart(Option<UsageState>, Option<String>),
     /// The attempt ended with a decision that is not "continue": the caller
     /// closes the stream or fails the request. The decision is computed inside
     /// the attempt because only it can see the live tool batch.
@@ -700,8 +702,15 @@ pub fn forward(body: Value) -> Result<()> {
             diag.code = error.code.clone().unwrap_or_default();
         }
     }
+    // Requirement 9: the record is published on the caller own stream, because
+    // host session storage is not shared between two host dispatches (C-09), so a
+    // later usage query cannot see this request ring entry. The comment is inert
+    // for OpenAI clients and is emitted on the failure path too, so a cut
+    // mid-reply still tells the caller how many attempts and continuations ran.
+    diagnostics::emit_wire(&diag);
     diagnostics::record(diag);
-    result
+    result?;
+    sdk::stream_bytes(b"data: [DONE]\n\n")
 }
 
 fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
@@ -855,6 +864,21 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                             format!("{}；强制刷新凭据失败：{}", error.message, refresh.message);
                         return Err(with_note(error, max_mode_note.as_deref()));
                     }
+                }
+            }
+            // Nothing reached the caller, so the same request is replayed as-is:
+            // no assistant text is folded back, no continuation prompt is added and
+            // the continuation budget is untouched. Only `attempts` grows, which is
+            // what bounds a peer that keeps closing the connection early.
+            Ok(AttemptEnd::Restart(usage, diagnostic)) => {
+                out.record_usage(usage);
+                if diagnostic.is_some() {
+                    recovery.last_cut = diagnostic;
+                }
+                let wait_ms = recovery.backoff_ms();
+                if wait_ms > 0 {
+                    sdk::sleep(wait_ms as u64)?;
+                    diag.recovery_waits_ms = diag.recovery_waits_ms.saturating_add(wait_ms);
                 }
             }
             Ok(AttemptEnd::Continue(usage, diagnostic)) => {
@@ -1028,13 +1052,16 @@ fn outcome(
 ) -> AttemptEnd {
     match decision {
         EndDecision::Continue => AttemptEnd::Continue(usage, diagnostic),
+        EndDecision::Restart => AttemptEnd::Restart(usage, diagnostic),
         other => AttemptEnd::Ended(other, usage, diagnostic),
     }
 }
 
 fn decision_error(decision: EndDecision, recovery: &RecoveryState, timeouts: &Timeouts) -> Error {
     match decision {
-        EndDecision::Continue => partial_stream_error(recovery, timeouts),
+        // Neither is a terminal verdict: both open another attempt, so reaching
+        // here means the caller closed the loop instead.
+        EndDecision::Continue | EndDecision::Restart => partial_stream_error(recovery, timeouts),
         EndDecision::Finish | EndDecision::FinishTools => {
             Error::http(502, "Cursor 回复提前结束").with_code(codes::STREAM_EOF)
         }
@@ -1420,10 +1447,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                     }
                     f::MSG_EXEC => {
                         let exec = proto::checked_fields_502(&message.data)?;
-                        // Requirement 4.4: record that the upstream entered tool
-                        // semantics before we know whether the call is answerable.
-                        batch.observed = true;
-                        if let Some(call) = handle_exec(
+                        match handle_exec(
                             &exec,
                             tools,
                             &mut attempt.seq,
@@ -1431,23 +1455,39 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                             request_id,
                             timeouts.append_timeout_ms,
                         )? {
-                            let id = call["id"].as_str().unwrap_or_default().to_string();
-                            // The index must be taken after the duplicate check:
-                            // a repeated id used to claim the next slot and leave
-                            // a hole in the caller's tool_calls array.
-                            if !batch.emitted.contains(&id) {
-                                let index = batch.emitted.len();
-                                batch.emitted.insert(id);
-                                diag.tool_calls = batch.emitted.len() as u32;
-                                out.delta(json!({"tool_calls":[{
-                                    "index": index,
-                                    "id": call["id"],
-                                    "type":"function",
-                                    "function":{"name":call["name"],"arguments":call["arguments"]}
-                                }]}))?;
+                            ExecOutcome::Call(call) => {
+                                // Requirement 4.4: the caller is about to hold a
+                                // tool call, so recovery must never continue past
+                                // this turn.
+                                batch.observed = true;
+                                let id = call["id"].as_str().unwrap_or_default().to_string();
+                                // The index must be taken after the duplicate
+                                // check: a repeated id used to claim the next slot
+                                // and leave a hole in the caller's array.
+                                if !batch.emitted.contains(&id) {
+                                    let index = batch.emitted.len();
+                                    batch.emitted.insert(id);
+                                    diag.tool_calls = batch.emitted.len() as u32;
+                                    out.delta(json!({"tool_calls":[{
+                                        "index": index,
+                                        "id": call["id"],
+                                        "type":"function",
+                                        "function":{"name":call["name"],"arguments":call["arguments"]}
+                                    }]}))?;
+                                }
                             }
-                        } else if !exec.iter().any(|field| field.num == f::EXEC_ENVIRONMENT) {
-                            batch.answered += 1;
+                            // The plugin answered this exec itself: the MCP
+                            // catalogue handshake and the environment probe are
+                            // tool *protocol*, not a tool the caller asked for.
+                            // Counting them as an answered call closed the batch
+                            // before the model had produced any call (real
+                            // single-tool turn, 2026-12-02: expected=1,
+                            // answered=1, emitted=0 -> cursor_tool_calls_unavailable).
+                            ExecOutcome::Served => {}
+                            ExecOutcome::Refused => {
+                                batch.observed = true;
+                                batch.answered += 1;
+                            }
                         }
                     }
                     f::MSG_KV => handle_kv(
@@ -1520,6 +1560,25 @@ fn handle_kv(
     Ok(())
 }
 
+/// What the plugin did with one upstream exec message.
+///
+/// The previous signature returned `Option<Value>`, so "I answered this exec
+/// myself" and "I cannot run this tool" were both `None`. The caller then counted
+/// both as an answered tool call, which closed the declared batch before the model
+/// had produced any call: a single-tool turn whose only exec was the MCP catalogue
+/// handshake ended with `expected=1 answered=1 emitted=0` and a
+/// `cursor_tool_calls_unavailable` failure (real request, 2026-12-02).
+enum ExecOutcome {
+    /// A tool call for the caller, to be emitted as a tool_calls delta.
+    Call(Value),
+    /// The plugin answered the exec itself: the MCP catalogue handshake and the
+    /// environment probe are tool-protocol traffic, not a call the caller asked
+    /// for, so they never count towards the declared batch.
+    Served,
+    /// The upstream asked for a tool this plugin cannot run.
+    Refused,
+}
+
 fn handle_exec(
     es: &[Field],
     tools: &[ToolDef],
@@ -1527,7 +1586,7 @@ fn handle_exec(
     headers: &Value,
     request_id: &str,
     append_timeout_ms: u64,
-) -> Result<Option<Value>> {
+) -> Result<ExecOutcome> {
     let id = proto::pb_num(es, f::EXEC_ID);
     let exec_id = proto::pb_str(es, f::EXEC_CALL_ID);
 
@@ -1543,7 +1602,7 @@ fn handle_exec(
         Ok(())
     };
 
-    let unavailable = |seq: &mut u64| -> Result<Option<Value>> {
+    let unavailable = |seq: &mut u64| -> Result<ExecOutcome> {
         let msg = Pb::new()
             .nested(
                 f::EXEC_REPLY,
@@ -1558,7 +1617,7 @@ fn handle_exec(
         bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
         *seq += 1;
         close_exec(seq)?;
-        Ok(None)
+        Ok(ExecOutcome::Refused)
     };
 
     for e in es {
@@ -1624,7 +1683,7 @@ fn handle_exec(
                 if !tools.iter().any(|tool| tool.name == tool_name) {
                     return unavailable(seq);
                 }
-                return Ok(Some(json!({
+                return Ok(ExecOutcome::Call(json!({
                     "id": cid,
                     "name": tool_name,
                     "arguments": tool_args.to_string()
@@ -1656,7 +1715,7 @@ fn handle_exec(
                 bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
                 close_exec(seq)?;
-                return Ok(None);
+                return Ok(ExecOutcome::Served);
             }
             f::EXEC_ENVIRONMENT => {
                 let res = Pb::new()
@@ -1680,7 +1739,7 @@ fn handle_exec(
                 bidi_append(headers, request_id, &msg, *seq, append_timeout_ms)?;
                 *seq += 1;
                 close_exec(seq)?;
-                return Ok(None);
+                return Ok(ExecOutcome::Served);
             }
             _ => {}
         }

@@ -7,12 +7,22 @@
 //! provides. Records never contain credentials, prompts or tool arguments: only
 //! identifiers, counters, timings and outcome codes.
 //!
-//! Requirement 9 of the 0.2.x plan asks for the script to read these records
-//! back. The host has no route that invokes a pack method on demand, so the ring
-//! is published through `usage.query`, whose JSON the host forwards unchanged to
-//! `/api/accounts/usage/snapshot`. That keeps the record inside the plugin (no
-//! new host interface is invented) while making it observable from a real
-//! request test.
+//! Requirement 9 of the 0.2.x plan asks for a script to read these records back.
+//! Two channels exist, and only one of them works against the real host:
+//!
+//! * `usage.query` publishes the whole ring, and the host forwards that JSON
+//!   unchanged to `/api/accounts/usage/snapshot`.
+//! * Every request also ends with a single SSE comment carrying its own record
+//!   (`WIRE_PREFIX`), which the host relays verbatim.
+//!
+//! Measured against the real host, host session storage does not survive one
+//! dispatch: six completed conversations followed by eight `usage.query` calls
+//! read back an empty ring every time, so the snapshot only ever shows records
+//! written by the `usage.query` call itself. The wire comment is therefore the
+//! channel real-request tests assert on; the ring stays as the in-process view
+//! (and because it is what an in-host caller would see), and it is never claimed
+//! to be cross-request visible in production. See C-09 in
+//! `docs/13-open-issues.md`.
 
 use super::sdk;
 use super::Value;
@@ -61,6 +71,22 @@ pub struct Record {
     /// request from one that broke mid-reply, so it is recorded rather than
     /// inferred from the attempt count.
     pub head_sent: bool,
+}
+
+/// Prefix of the SSE comment that carries one record to the caller. A comment
+/// line is inert for every OpenAI client (the SSE parser skips it) while staying
+/// readable by the test scripts.
+pub const WIRE_PREFIX: &str = ": halo-cursor-diagnostics ";
+
+/// Publishes one record to the caller's stream as an SSE comment.
+///
+/// A failed write is deliberately ignored: the record describes a request that
+/// has already been decided, and turning a diagnostic write into a request
+/// failure would be worse than losing one line. This is the only place where a
+/// result is dropped on purpose.
+pub fn emit_wire(record: &Record) {
+    let line = format!("{WIRE_PREFIX}{}\n\n", record.as_json());
+    let _ = sdk::stream_bytes(line.as_bytes());
 }
 
 impl Record {

@@ -20,7 +20,7 @@
 - **修法**：心跳失败计数 + 分类，连续 N 次失败才判定流死，且优先尝试一次重发。
 
 ### P1-03 六类超时未分离
-**状态**：`FIXED`（阶段二）。新建 `stream::Timeouts`，含 connect/first_output/stream_idle/heartbeat/tool_count_wait/append/recovery_budget 七项，建连超时不再是魔法数字。测试：`chat::tests::timeouts_keep_the_six_deadlines_independent`。
+**状态**：`FIXED`（阶段二）。新建 `stream::Timeouts`，含 connect/first_output/stream_idle/heartbeat/append_timeout/recovery_budget 六项，建连超时不再是魔法数字；`tool_count_wait` 在 P0-11 删除静默兜底后随之移除（0.2.1 文档遗漏，本轮更正）。测试：`chat::tests::timeouts_keep_the_six_deadlines_independent`。
 - **证据**：`src/chat.rs:14-19`（`HEARTBEAT_MS` / `FIRST_OUTPUT_MS` / `STALL_MS` / `TOOL_COUNT_WAIT_MS` / `APPEND_TIMEOUT_MS`），`src/chat.rs:829` 硬编码 15 s
 - **问题**：目前存在心跳间隔、首包、流空闲、append、建连（硬编码 15000）五个参数，但缺少“恢复超时”与“总体预算”两个维度，且建连超时以魔法数字写在调用处。没有任何地方可以回答“这个请求总共花了多久、花在哪个阶段”。
 - **需求条款**：3.4「六类超时分离，不得把总体预算当 RunSSE 下载超时」
@@ -211,14 +211,53 @@ Err(error) if !max_mode && !out.started
 - **需求条款**：11「13 类错误码统一」与宿主 ABI 契约
 - **修法**：`upstream_code` 只输出整数或 `null`；未识别的 gRPC 名字输出 `null`，不臆造数字。
 
+## 十、0.2.x 生产稳定性完善（0.2.2）
+
+核对方法见 `docs/14-production-review.md`。以下 8 项全部由本轮源码复核或真实请求确认，均已修复并带测试。
+
+### N-02 `classify` 的 `kind` 越出宿主枚举（P0）
+**状态**：`FIXED`。`errors::host_kind()` 把 11 个内部 kind 映射进宿主四变体，`errors::host_view()` 只输出宿主反序列化的五个字段；`policy()` 另带 `detailKind`。测试：`errors::tests::every_plugin_kind_maps_into_the_host_enum` 等 3 项。
+- **证据**：真实 502 返回 `插件返回的错误分类无法解析：unknown variant `partial_stream`, expected one of `quota_limited`, `token_expired`, `content_blocked`, `fatal``；宿主二进制 `struct RawClassification with 5 elements`。
+- **问题**：宿主丢弃整份分类并用一行解析错误覆盖真实原因（与 N-01 同族：上次只修了 `upstream_code` 的类型）。
+
+### N-03 `ToolCallState::ready()` 重置状态，重开续接闸门（P0，P0-07 的回归）
+**状态**：`FIXED`。删除 `ready()`，改为不改状态的 `settled()`；无工具可发的批次返回 `Fail(cursor_tool_calls_unavailable)` 而不是谎报 `finish_reason="tool_calls"`。
+- **证据**：`ready()` 在 `satisfied() >= expected && emitted.is_empty()` 时执行 `*self = Self::default()`；调用点 `src/chat.rs` 每条消息都只为副作用调用它。
+- **问题**：全部拒绝的批次被清零 `observed` → `touched()` 变 false → 续接重新被允许，与 P0-07 相反。旧测试直接构造 `observed: true` 的批次，绕过了消息循环。
+
+### N-04 零产出的传输切断被当成终态（P0）
+**状态**：`FIXED`。新增 `EndDecision::Restart` 与 `silent_restart()`：调用方什么都没收到时重放同一请求（不拼接续写提示、不折叠上下文、`continues` 保持 0），受 attempt 预算约束。测试：`stream::tests::a_cut_before_any_output_restarts_within_the_attempt_budget` 等 5 项 + 集成 2 项。
+- **证据**：真实单工具回合在 30 s 被上游切断（`peer closed connection without sending TLS close_notify`），`chars=0 calls=0`，客户端收到 502。
+- **问题**：上游每连接寿命约 30 s（`docs/10`），慢首 token 的请求必然失败，而调用方其实什么都没收到。
+
+### N-05 `max_attempts` 是死配置（P1）
+**状态**：`FIXED`。`max_attempts = min(max_continues + 1, MAX_ATTEMPTS_CEILING = 8)`。测试：`stream::tests::the_attempt_budget_follows_the_continuation_cap` + 集成 `a configured continuation budget above three is actually granted`。
+- **证据**：`Timeouts::with_max_continues` 只改 `max_continues`，`max_attempts` 恒为 3；配置 5 时真实请求 `attempts=3 continues=2`。
+
+### N-06 真实宿主读不到诊断环（P1，P2-23 的实质缺陷）
+**状态**：`FIXED`（改通道）。每次请求把记录作为 SSE 注释 `: halo-cursor-diagnostics {json}` 发给调用方，成功与失败两条路径都发。测试：集成 3 项。
+- **证据**：6 次成功对话后连续 8 次 `usage.query`，`/api/accounts/usage/snapshot` 的 `diagnostics` 恒为 `clientRequests=0 records=0`；宿主 `kv` 表无插件 session 键，插件目录无 state 文件（能力限制 C-09）。
+- **问题**：`usage.query` 透传只在 stub 宿主成立，真实宿主跨 dispatch 不共享 session。
+
+### N-07 结构化输出被续接（P1）
+**状态**：`FIXED`。`RecoveryState::restricting(structured)` 直接拒绝续接，切断按 `cursor_partial_stream` 明确失败。测试：`stream::tests::a_structured_request_never_continues` + 集成 `a structured reply is never continued`。
+
+### N-08 续接正文重复（P1）
+**状态**：`FIXED`。`stream::trim_overlap` 按最长重叠前缀（≥8 字节，UTF-8 边界对齐）裁掉重发段；`ConversationState::tail` 提供裁剪窗口。
+
+### N-09 MCP 目录握被当成「已应答的工具调用」（P0）
+**状态**：`FIXED`。`handle_exec` 返回值由 `Option<Value>` 改为三态 `ExecOutcome::Call / Served / Refused`：只有 `Refused` 累加 `answered`，`Call` 才置 `observed`。测试：集成 `the MCP handshake never counts as an answered tool call`、`a handshake-only cut replays instead of failing the tool turn`。
+- **证据**：真实单工具回合的 exec 只有字段 `[19, 36, 55]`（36 = MCP 目录，19/55 为上游新增的未知字段），插件应答后 `expected=1 answered=1 emitted=0`，`tool_batch_ready` 判定直接以 `cursor_tool_calls_unavailable` 收场。
+- **问题**：`None` 同时表示「插件自己应答了」与「拒绝执行」，调用点用 `!has(EXEC_ENVIRONMENT)` 区分，于是 MCP 握手也被计为一次拒绝，批次在模型给出任何调用前就被判为「全被拒」。
+
 ## 汇总
 
 | 严重度 | 数量 | 编号 |
 | --- | --- | --- |
-| P0 | 9 | 01, 02, 06, 07, 10, 11, 17, 22, N-01 |
-| P1 | 12 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21 |
+| P0 | 13 | 01, 02, 06, 07, 10, 11, 17, 22, N-01, N-02, N-03, N-04, N-09 |
+| P1 | 16 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21, N-05, N-06, N-07, N-08 |
 | P2 | 4 | 13, 15, 23, 24 |
-| 合计 | 25 | 0.1.13 基线 24 项 + 0.2.1 由宿主日志追加 N-01 |
+| 合计 | 33 | 0.1.13 基线 24 项 + 0.2.1 追加 N-01 + 0.2.2 复核追加 N-02…N-09 |
 
 ## 实施顺序
 

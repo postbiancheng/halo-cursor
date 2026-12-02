@@ -38,6 +38,9 @@ const maxRequired = {error: {code: "failed_precondition", details: [
   {debug: {details: {title: "Max Mode Required"}}},
 ]}}
 const tool = (id) => frame(field(2, concat(field(1, 1), field(11, concat(field(3, id), field(5, "lookup"))))))
+// The MCP catalogue handshake: an exec that carries no tool call, only the
+// plugin's own tool-catalogue service (exec field 36).
+const mcpHandshake = (id = 3) => frame(field(2, concat(field(1, id), field(36, Buffer.alloc(0)))))
 
 function requestLength(bytes) {
   assert.equal(bytes[0], 10)
@@ -250,8 +253,23 @@ function hostRun(scenario) {
     get done() {
       return events.some((line) => line === "data: [DONE]\n\n")
     },
+    // SSE framing, not string slicing: comments are legal events that carry no
+    // JSON payload (the plugin puts its per-request diagnostics there).
     get frames() {
-      return events.filter((line) => !line.includes("[DONE]")).map((line) => JSON.parse(line.slice(6)))
+      return events
+        .filter((line) => line.startsWith("data: ") && !line.includes("[DONE]"))
+        .map((line) => JSON.parse(line.slice(6)))
+    },
+    get comments() {
+      return events.filter((line) => line.startsWith(": ")).map((line) => line.slice(2).trim())
+    },
+    get raw() {
+      return events.join("")
+    },
+    get diagnostics() {
+      const prefix = "halo-cursor-diagnostics "
+      const line = this.comments.filter((entry) => entry.startsWith(prefix)).at(-1)
+      return line ? JSON.parse(line.slice(prefix.length)) : null
     },
   }
 }
@@ -618,15 +636,86 @@ test("read diagnostics distinguish a silent downlink from confirmed uplink heart
   assert.match(run.output.error.message, /总 30000 ms，空闲 30000 ms，已收 [1-9][0-9]* 字节，0 次上行心跳，距上次上行确认 30000 ms/)
 })
 
-test("EOF before output or after tool calls never resumes", () => {
-  const noOutput = hostRun({attempts: [{chunks: []}]})
+test("EOF before output or after tool calls never continues text", () => {
+  // A cut that carried nothing is replayed as a restart (not a continuation), so
+  // it must stop at the attempt budget instead of looping: one attempt per
+  // configured continuation, capped.
+  const noOutput = hostRun({
+    settings: {maxStreamContinues: 0},
+    attempts: [{chunks: []}],
+  })
   assert.equal(noOutput.output.error.code, "cursor_stream_eof")
   assert.match(noOutput.output.error.message, /EOF 诊断（request_id=[0-9a-f-]+，总 0 ms，空闲 0 ms，已收 0 字节/)
+  assert.equal(noOutput.attempts, 1)
   assert.ok(!noOutput.calls.includes("stream.head"))
   const tools = hostRun({attempts: [{chunks: [toolCount(2), tool("first")]}]})
   assert.equal(tools.output.error.code, "cursor_partial_stream")
   assert.equal(tools.done, false)
   assert.equal(tools.attempts, 1)
+})
+
+test("a cut before any output replays the request instead of failing it", () => {
+  // Measured: the cursor/auto peer closes the RunSSE connection after ~30 s
+  // (docs/10-real-request-report.md). A slow first token therefore ended a whole
+  // request as a 502 even though the caller had received nothing at all.
+  const run = hostRun({attempts: [
+    {chunks: [], readError: {message: "peer closed connection without sending TLS close_notify", status: 502}},
+    {chunks: [content("hello"), end()]},
+  ]})
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 2)
+  assert.deepEqual(run.frames.map((frame) => frame.choices[0].delta.content).filter(Boolean), ["hello"])
+  const record = run.diagnostics
+  assert.equal(record.attempts, 2)
+  // Nothing was streamed, so this is not a continuation: no transcript is folded
+  // back and the continuation budget stays untouched.
+  assert.equal(record.continues, 0)
+  assert.equal(record.partial, false)
+  for (const entry of run.appended) {
+    assert.ok(!entry.message.includes(Buffer.from("请从断点处继续输出")))
+  }
+})
+
+test("a tool call the caller never received may also be replayed", () => {
+  // A real single-tool turn failed at 30 s with cursor_tool_calls_unavailable:
+  // the upstream had been cut while still composing the call, so the batch was
+  // "touched" but nothing reached the caller. Refusing outright threw away a turn
+  // that a replay answers correctly.
+  const run = hostRun({attempts: [
+    {chunks: [toolCount(1)], readError: {message: "peer closed connection without sending TLS close_notify", status: 502}},
+    {chunks: [toolCount(1), tool("first"), end()]},
+  ]})
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 2)
+  assert.equal(run.diagnostics.continues, 0)
+  assert.equal(run.frames.at(-1).choices[0].finish_reason, "tool_calls")
+  assert.equal(run.frames.flatMap((frame) => frame.choices[0].delta.tool_calls ?? []).length, 1)
+})
+
+test("the MCP handshake never counts as an answered tool call", () => {
+  // Real single-tool turn (2026-12-02): the upstream asked for the tool
+  // catalogue, the plugin answered it, and the declared batch was then treated as
+  // satisfied (expected=1 answered=1 emitted=0). The turn failed with
+  // cursor_tool_calls_unavailable before the model had produced any call at all.
+  const run = hostRun({attempts: [{chunks: [toolCount(1), mcpHandshake(), tool("first"), end()]}]})
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 1)
+  assert.equal(run.frames.at(-1).choices[0].finish_reason, "tool_calls")
+  assert.equal(run.frames.flatMap((frame) => frame.choices[0].delta.tool_calls ?? []).length, 1)
+})
+
+test("a handshake-only cut replays instead of failing the tool turn", () => {
+  // Same root cause on the cut path: with the handshake counted as an answer the
+  // attempt looked like a refused batch. The caller held nothing, so the request
+  // must be replayed within the attempt budget.
+  const run = hostRun({attempts: [
+    {chunks: [toolCount(1), mcpHandshake()], readError: {message: "peer closed connection without sending TLS close_notify", status: 502}},
+    {chunks: [toolCount(1), mcpHandshake(), tool("first"), end()]},
+  ]})
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 2)
+  assert.equal(run.diagnostics.continues, 0)
+  assert.equal(run.frames.at(-1).choices[0].finish_reason, "tool_calls")
 })
 
 test("a host stream-idle timeout resumes partial text", () => {
@@ -952,6 +1041,57 @@ test("continuations wait a bounded backoff before reopening the upstream", () =>
   assert.deepEqual(run.sleeps, [250, 500])
 })
 
+test("a completed request publishes its diagnostics on the caller stream", () => {
+  // Requirement 9: the host gives the plugin no log channel, and host session
+  // storage is not shared between two dispatches (C-09), so the only place a real
+  // request script can read a record is the stream itself. The record travels as
+  // an SSE comment, which is inert for every OpenAI client.
+  const run = hostRun({attempts: [{chunks: [content("hi"), end()]}]})
+  assert.equal(run.done, true)
+  const record = run.diagnostics
+  assert.equal(record.attempts, 1)
+  assert.equal(record.continues, 0)
+  assert.equal(record.outcome, "finished")
+  // A successful request has no error code, by design.
+  assert.equal(record.code, "")
+  assert.equal(record.endReason, "end_frame")
+  assert.equal(record.partial, false)
+  assert.equal(record.headSent, true)
+  assert.match(record.requestId, /^[0-9a-f-]{36}$/)
+  assert.equal(typeof record.headMs, "number")
+  // The comment arrives before the terminator, so a stream reader that stops at
+  // [DONE] has already seen it.
+  assert.ok(
+    run.raw.indexOf(": halo-cursor-diagnostics ") < run.raw.indexOf("data: [DONE]"),
+    "the record must arrive before the terminator",
+  )
+})
+
+test("the wire record never carries the prompt or a credential", () => {
+  const run = hostRun({attempts: [{chunks: [content("hi"), end()]}]})
+  const raw = run.raw
+  assert.equal(raw.includes("test-token"), false)
+  assert.equal(raw.includes("fixture prompt"), false)
+  assert.equal(raw.includes("accessToken"), false)
+})
+
+test("a cut mid-reply still publishes diagnostics to the caller", () => {
+  // The failure path matters most: this is the shape a real 30-second upstream
+  // cut produces, and the caller must still learn how many attempts ran. The
+  // stream is closed by an error event, so there is no [DONE] terminator.
+  const run = hostRun({
+    settings: {maxStreamContinues: 0},
+    attempts: [{chunks: [content("partial")]}],
+  })
+  assert.equal(run.done, false)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  const record = run.diagnostics
+  assert.equal(record.attempts, 1)
+  assert.equal(record.continues, 0)
+  assert.equal(record.partial, true)
+  assert.equal(record.outcome, "partial")
+  assert.equal(record.code, "cursor_partial_stream")
+})
 test("a structured reply is never continued", () => {
   // Requirement 6.9: a resumed generation is a new sample, so it cannot be
   // trusted to keep a JSON-schema reply valid. The cut is reported as partial

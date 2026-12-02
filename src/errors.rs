@@ -370,6 +370,39 @@ fn reported_code(params: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// The four kinds the host models in `RawClassification`.
+///
+/// Verified against the shipped host: it deserialises `kind` into a strict enum
+/// with exactly these variants. Any other string makes it discard the whole
+/// classification and answer
+/// "插件返回的错误分类无法解析：unknown variant `partial_stream`, expected one of
+/// `quota_limited`, `token_expired`, `content_blocked`, `fatal`"
+/// in place of the real message (observed on a real cursor/auto request that
+/// failed with a refused tool batch, 2026-12-02). The precise kind therefore
+/// travels in `detailKind` and in the canonical `code`, never in `kind`.
+pub fn host_kind(kind: &str) -> &'static str {
+    match kind {
+        "token_expired" => "token_expired",
+        "content_blocked" => "content_blocked",
+        // Everything the host should wait out or retry after a pause. The
+        // plugin publishes its own `stop` decision for the rest.
+        "quota_limited" | "rate_limited" | "capacity" => "quota_limited",
+        _ => "fatal",
+    }
+}
+
+/// Rewrites a classification into the host envelope: exactly the five fields the
+/// host deserialises, with `kind` restricted to `host_kind`.
+pub fn host_view(class: &Value) -> Value {
+    json!({
+        "kind": host_kind(class["kind"].as_str().unwrap_or("fatal")),
+        "status": class["status"],
+        "message": class["message"],
+        "upstream_code": class["upstream_code"],
+        "reset_at": class["reset_at"],
+    })
+}
+
 pub fn policy(status: u16, body: &Value) -> Value {
     let class = classify(status, body);
     let kind = class["kind"].as_str().unwrap_or("fatal");
@@ -379,7 +412,10 @@ pub fn policy(status: u16, body: &Value) -> Value {
     );
     json!({
         "stop": stopped || matches!(kind, "token_expired" | "content_blocked" | "request_invalid" | "client_version" | "partial_stream" | "append_unconfirmed" | "plugin_resource_limit"),
-        "kind": kind,
+        // Host-visible enum first, precise kind second: the host rejects an
+        // envelope whose `kind` is outside its four variants.
+        "kind": host_kind(kind),
+        "detailKind": kind,
         // Requirement 11: callers get the category, not just the raw kind, so a
         // host can group failures without knowing every kind name.
         "code": codes::for_kind(kind),
@@ -490,6 +526,76 @@ mod tests {
         assert_eq!(retry_after("invalid"), None);
     }
 
+    #[test]
+    fn every_plugin_kind_maps_into_the_host_enum() {
+        // The host enum has exactly four variants. A fifth name silently
+        // destroyed the message on a real request (2026-12-02), so the mapping is
+        // asserted rather than assumed.
+        let host = ["quota_limited", "token_expired", "content_blocked", "fatal"];
+        for kind in [
+            "quota_limited",
+            "rate_limited",
+            "capacity",
+            "token_expired",
+            "content_blocked",
+            "partial_stream",
+            "append_unconfirmed",
+            "plugin_resource_limit",
+            "client_version",
+            "request_invalid",
+            "fatal",
+            "something_new",
+        ] {
+            let mapped = host_kind(kind);
+            assert!(
+                host.contains(&mapped),
+                "{kind} -> {mapped} is not a host kind"
+            );
+        }
+        assert_eq!(host_kind("rate_limited"), "quota_limited");
+        assert_eq!(host_kind("token_expired"), "token_expired");
+        assert_eq!(host_kind("partial_stream"), "fatal");
+    }
+
+    #[test]
+    fn the_host_view_keeps_exactly_the_five_deserialised_fields() {
+        // RawClassification reads kind/status/message/upstream_code/reset_at.
+        // Extra fields would be an unverified assumption, so the envelope stays
+        // exactly that shape and the precise kind travels in `message`.
+        let class = classify(
+            502,
+            &json!({"message":"Cursor 流已输出后中断：已续写 0 次","code":"cursor_partial_stream"}),
+        );
+        assert_eq!(class["kind"], "partial_stream");
+        let view = host_view(&class);
+        let mut keys: Vec<&String> = view.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["kind", "message", "reset_at", "status", "upstream_code"]
+        );
+        assert_eq!(view["kind"], "fatal");
+        assert_eq!(view["message"], class["message"]);
+        assert_eq!(view["upstream_code"], class["upstream_code"]);
+    }
+
+    #[test]
+    fn the_policy_reports_a_host_kind_and_the_precise_kind() {
+        let rate = policy(
+            429,
+            &json!({"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}),
+        );
+        assert_eq!(rate["kind"], "quota_limited");
+        assert_eq!(rate["detailKind"], "rate_limited");
+        assert_eq!(rate["code"], codes::RATE_LIMITED);
+        let cut = policy(
+            502,
+            &json!({"message":"Cursor 流已输出后中断：已续写 0 次"}),
+        );
+        assert_eq!(cut["kind"], "fatal");
+        assert_eq!(cut["detailKind"], "partial_stream");
+        assert_eq!(cut["stop"], true);
+    }
     #[test]
     fn classifies_auth_quota_and_content() {
         let auth = classify(
