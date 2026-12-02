@@ -63,8 +63,12 @@ SMOKE PASS
 
 | 文件 | 大小 | SHA256 |
 | --- | --- | --- |
-| `dist/agent2api-wasm-halo-cursor-0.2.0.zip` | 216 KiB | `2195d22431caae3cf9a7a9044d2651e22cd140f4c8bc3880f020f5665e8f7d64` |
+| `dist/agent2api-wasm-halo-cursor-0.2.0.zip` | 216 KiB | `abd6259a95126a3a16850753093a1e11c3866b192239a7988a88bd9056cacd8f` |
 | `dist/halo-cursor.wasm` | 532 KiB | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279` |
+
+构建来源：`git_commit=24f2133ed6ab6a60489a7ff75945da8cce99005e`、`worktree=clean`（记录在 `dist/agent2api-wasm-halo-cursor-0.2.0.zip.build-info`）。
+
+> **关于可复现性**：`scripts/pack.sh` 用 `zip -X` 打包，但 zip 仍会记录各条目的文件修改时间，因此**每次重新打包 zip 的 SHA256 都会变化**，而 `halo-cursor.wasm` 的 SHA256 恒定。校验产物完整性时以 **wasm 哈希 + build-info 里的 git_commit** 为准；zip 哈希只用于校验某一次具体分发。这是构建脚本的已知限制，未在本轮修改（改动 `pack.sh` 会让已发布产物的校验方式变化，超出本次整改范围）。
 
 ## 复现方式
 
@@ -88,3 +92,24 @@ SMOKE PASS
 也就是说：2 是稳定值，3 是某次快照里 On-demand 分支短暂成立（上游 `hardLimit` 与 `spendLimitUsage` 之间存在最终一致性延迟）造成的瞬时结果。同一账号同一时段两次读取 `available` 几乎相同（34.594 vs 34.596）也印证是同一份上游数据的轻微变动，而非插件逻辑差异。
 
 **结论**：用量链路在 0.2.0 与 0.1.13 之间无语义变化，无需修复。本报告后续以复测值 `windows=2` 为准。
+
+## 最终安装验证（提交后重新构建的产物）
+
+提交 `24f2133` 后在干净工作区重新打包（`worktree=clean`、`git_commit=24f2133ed6ab6a60489a7ff75945da8cce99005e`），装进宿主并跑第三次冒烟：
+
+```
+PROGRESS: 15.1s, 318 content deltas, 1129 chars
+PROGRESS: 35.6s, 765 content deltas, 2948 chars
+OK: plugin 0.2.0 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.59 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=2.66s, 1 content deltas
+OK: cursor/auto long chat: 43.6s one stream, 1142 content deltas, 4409 chars
+SMOKE PASS
+```
+
+三次 0.2.0 冒烟汇总：TTFT 2.80 / 2.42 / 2.66 s；长流 41.5 / 49.0 / 43.6 s，均为单条流、无断流、无提前收尾。用量稳定为 2 个窗口。
+
+这证明**最终发布的产物本身**（而非仅开发中途的构建）在真实宿主 + 真实账号上可安装、可认证、可列模型、可查用量、可转发长短对话。
