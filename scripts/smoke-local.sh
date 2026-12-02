@@ -78,7 +78,17 @@ def read_sse(response, started):
     data = []
     event = ""
     last_content = None
+    last_progress = started
     for raw in response:
+        now = time.monotonic()
+        if now - last_progress >= 15:
+            print(
+                f"PROGRESS: {now - started:.1f}s, {outcome['events']} content deltas, "
+                f"{outcome['chars']} chars",
+                file=sys.stderr,
+                flush=True,
+            )
+            last_progress = now
         line = raw.decode("utf-8").rstrip("\r\n")
         if line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
@@ -301,6 +311,10 @@ def expect_halo_route(started_at):
             None,
         )
         if recent:
+            # 统计条目先创建后补状态：status 为 0/None 表示仍在收尾，继续轮询到截止时间。
+            if recent.get("status") in (0, None):
+                time.sleep(0.5)
+                continue
             if recent.get("providerLabel") != "Halo Cursor" or recent.get("status") != 200:
                 fail(
                     f"smoke halo-cursor request status={recent.get('status')!r} "
@@ -329,11 +343,12 @@ long_seconds = float(os.environ.get("HALO_CURSOR_AUTO_LONG_SECONDS", "40"))
 if not 0 < long_seconds < float("inf"):
     fail("HALO_CURSOR_AUTO_LONG_SECONDS must be finite and positive")
 long_started_at = int(time.time() * 1000)
-# ~1000字通常墙钟 >40s，又不易把 16 次传输续写打满。
+# 目标长度按测试时长估算；明确要求收尾，避免“至少”导致无界生成。
+target_chars = max(1200, int(long_seconds * 90))
 outcome = chat(
-    "用中文写一篇大约1000字的文章，主题是流式 API 的可靠性："
-    "覆盖请求验证、首包、分帧、心跳、结束事件与超时，分小节展开，"
-    "不要提纲；写满约一千字后自然收束。",
+    f"用中文写一篇约{target_chars}字的文章，主题是流式 API 的可靠性："
+    "覆盖请求验证、首包、分帧、心跳、结束事件与超时，分小节展开；"
+    "写到目标篇幅附近后立即总结并结束，不要续写额外章节。",
     timeout=max(360, int(long_seconds) + 300),
 )
 expect_halo_route(long_started_at)

@@ -17,10 +17,10 @@ const STALL_MS: i64 = 90_000;
 const TOOL_COUNT_WAIT_MS: i64 = 30_000;
 const APPEND_TIMEOUT_MS: u64 = 60_000;
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-/// Agent2API's reqwest/rustls RunSSE path is often peer-closed around ~30s;
-/// Magpie's Node fetch to the same endpoint is not. Soft-continue stitches a
-/// new RunSSE onto the same client stream when that transport cut happens.
-const MAX_STREAM_CONTINUES: u32 = 16;
+/// Soft-continue starts a new RunSSE after a recognized transport or host
+/// stream-idle failure; this is a new generation request, not server-side resume.
+/// The budget lives in the plugin settings (`maxStreamContinues`, default
+/// `config::DEFAULT_MAX_STREAM_CONTINUES`) so it can be raised without a rebuild.
 const CONTINUE_USER: &str = "请从断点处继续输出，不要重复已经写过的内容。";
 
 fn text_of(content: &Value) -> String {
@@ -604,11 +604,13 @@ fn is_resumable_transport_cut(error: &Error) -> bool {
     ]
     .iter()
     .any(|part| message.contains(part))
+        || (error.code.as_deref() == Some("timeout")
+            && error.message.contains("脚本上游响应空闲超时"))
 }
 
 enum AttemptEnd {
     Done,
-    Continue(Option<TokenUsage>),
+    Continue(Option<TokenUsage>, Option<String>),
 }
 
 pub fn forward(body: Value) -> Result<()> {
@@ -643,6 +645,8 @@ pub fn forward(body: Value) -> Result<()> {
         usage: None,
     };
     let mut context = RunContext::new(messages, &tools);
+    let max_continues = config::max_stream_continues();
+    let mut last_cut_diagnostic = None;
     let mut continues = 0_u32;
     let mut continued_from = 0usize;
 
@@ -659,8 +663,11 @@ pub fn forward(body: Value) -> Result<()> {
             {
                 max_mode = true;
             }
-            Ok(AttemptEnd::Continue(usage)) if continues < MAX_STREAM_CONTINUES => {
+            Ok(AttemptEnd::Continue(usage, diagnostic)) if continues < max_continues => {
                 out.record_usage(usage);
+                if diagnostic.is_some() {
+                    last_cut_diagnostic = diagnostic;
+                }
                 // Visible text is preferred, but reasoning-only cuts still resume.
                 let partial = &out.text[continued_from..];
                 if !partial.is_empty() {
@@ -678,15 +685,29 @@ pub fn forward(body: Value) -> Result<()> {
                 continues += 1;
             }
             Ok(AttemptEnd::Done) => return Ok(()),
-            Ok(AttemptEnd::Continue(_)) => {
+            Ok(AttemptEnd::Continue(_, diagnostic)) => {
+                if diagnostic.is_some() {
+                    last_cut_diagnostic = diagnostic;
+                }
+                let detail = last_cut_diagnostic
+                    .as_deref()
+                    .map(|value| format!("；最近断流诊断：{value}"))
+                    .unwrap_or_default();
                 return Err(Error::http(
                     502,
-                    format!("Cursor 流已输出后中断：传输层切断且续写已用尽（{continues} 次）"),
+                    format!("Cursor 流已输出后中断：传输层切断且续写已用尽（{continues} 次，配置上限 {max_continues} 次{detail}）"),
                 )
                 .with_code("cursor_partial_stream"));
             }
             Err(mut error) if out.started && error.status != Some(499) => {
-                error.message = format!("Cursor 流已输出后中断：{}", error.message);
+                if let Some(diagnostic) = last_cut_diagnostic.as_deref() {
+                    error.message = format!(
+                        "Cursor 流已输出后中断：{}；此前断流诊断：{diagnostic}",
+                        error.message
+                    );
+                } else {
+                    error.message = format!("Cursor 流已输出后中断：{}", error.message);
+                }
                 error.code = Some("cursor_partial_stream".into());
                 return Err(error);
             }
@@ -790,6 +811,7 @@ fn run_attempt(
     // Do not pass timeout_ms: Agent2API treats it as a hard total deadline on
     // the upstream download. Magpie's RunSSE fetch likewise has no wall-clock
     // AbortSignal; longevity is gated by stream-idle + our own stall checks.
+    let opening_at = sdk::now();
     let mut response = http::open_raw(
         "POST",
         &format!("{}/agent.v1.AgentService/RunSSE", client::API),
@@ -821,6 +843,7 @@ fn run_attempt(
     let mut last_beat = started_at;
     let mut last_activity = started_at;
     let mut heartbeats = 0_u32;
+    let mut received_bytes = 0_u64;
     let mut empty_read_delay = client::EMPTY_READ_INITIAL_MS;
     let mut turn_ended = false;
     let mut wrote = false;
@@ -851,17 +874,24 @@ fn run_attempt(
             heartbeats += 1;
         }
 
+        let cut_diagnostic = || {
+            let failed_at = sdk::now();
+            let elapsed = failed_at.saturating_sub(opening_at);
+            let idle = failed_at.saturating_sub(last_activity);
+            let beat_gap = failed_at.saturating_sub(last_beat);
+            let turn = if turn_ended {
+                "已收到回合结束"
+            } else {
+                "未收到回合结束"
+            };
+            format!("request_id={request_id}，总 {elapsed} ms，空闲 {idle} ms，已收 {received_bytes} 字节，{heartbeats} 次上行心跳，距上次上行确认 {beat_gap} ms，{turn}")
+        };
         let chunk = match response.read() {
             Ok(chunk) => chunk,
             Err(mut error) => {
-                let elapsed = sdk::now().saturating_sub(started_at);
-                let turn = if turn_ended {
-                    "已收到回合结束"
-                } else {
-                    "未收到回合结束"
-                };
                 error.message = format!(
-                    "Cursor RunSSE 读取失败（{elapsed} ms，{heartbeats} 次上行心跳，{turn}）：{}",
+                    "Cursor RunSSE 读取失败（{}）：{}",
+                    cut_diagnostic(),
                     error.message
                 );
                 if out.started
@@ -869,25 +899,27 @@ fn run_attempt(
                     && error.status != Some(499)
                     && is_resumable_transport_cut(&error)
                 {
-                    return Ok(AttemptEnd::Continue(usage));
+                    return Ok(AttemptEnd::Continue(usage, Some(error.message)));
                 }
                 return Err(error);
             }
         };
         let Some(chunk) = chunk else {
             let partial_frame = decoder.has_partial_frame();
+            let diagnostic = format!("Cursor RunSSE EOF 诊断（{}）", cut_diagnostic());
             if !partial_frame && !turn_ended && (wrote || reasoned) && !out.tools_started {
-                return Ok(AttemptEnd::Continue(usage));
+                return Ok(AttemptEnd::Continue(usage, Some(diagnostic)));
             }
             let detail = if partial_frame {
                 "Connect 帧未收全"
             } else {
                 "缺少结束帧"
             };
-            return Err(
-                Error::http(502, format!("Cursor 回复中断（EOF，{detail}）"))
-                    .with_code("cursor_stream_eof"),
-            );
+            return Err(Error::http(
+                502,
+                format!("Cursor 回复中断（EOF，{detail}）：{diagnostic}"),
+            )
+            .with_code("cursor_stream_eof"));
         };
         if chunk.is_empty() {
             // Empty reads do not replenish the host fuel window. Keep first-byte
@@ -897,6 +929,7 @@ fn run_attempt(
             continue;
         }
         empty_read_delay = client::EMPTY_READ_INITIAL_MS;
+        received_bytes += chunk.len() as u64;
 
         let frames = decoder
             .push(&chunk)

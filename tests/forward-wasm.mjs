@@ -99,7 +99,9 @@ function hostRun(scenario) {
       case "http.close":
         break
       case "settings.get":
-        error = scenario.settingsError
+        if (scenario.settings && params.key in scenario.settings) result = scenario.settings[params.key]
+        else if (scenario.settingsErrors && params.key in scenario.settingsErrors) error = scenario.settingsErrors[params.key]
+        else error = scenario.settingsError
         break
       case "random.bytes":
         result = base64(Buffer.alloc(params.length, ++random))
@@ -171,6 +173,7 @@ function hostRun(scenario) {
           error = config.readError
           break
         }
+        if (String(params.id).startsWith("run-") && !source.length) tick += config?.eofDelay ?? 0
         result = source.length ? {data: base64(source.shift())} : {done: true}
         break
       }
@@ -322,6 +325,13 @@ test("gzip frames are supported and unknown compression is rejected", () => {
   assert.equal(failure.output.error.code, "cursor_connect_protocol")
 })
 
+test("five-second heartbeat cadence avoids extra appends during shorter read cycles", () => {
+  const run = hostRun({readStep: 3000, attempts: [{chunks: [content("one"), content("two"), end()]}]})
+  assert.equal(run.done, true)
+  // Initial append plus one heartbeat after six simulated seconds.
+  assert.equal(run.appended.length, 2)
+})
+
 test("one stream remains live across forty simulated seconds of active output", () => {
   const chunks = Array.from({length: 15}, (_, index) => content(String(index)))
   const run = hostRun({readStep: 3000, attempts: [{chunks: [...chunks, end()]}]})
@@ -416,25 +426,136 @@ test("EOF at a frame boundary resumes partial text once without reopening client
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
-test("repeated EOFs stop at the continuation limit", () => {
-  const run = hostRun({attempts: Array.from({length: 17}, (_, index) => ({
+test("repeated EOFs stop at the default continuation limit of 32", () => {
+  const run = hostRun({attempts: Array.from({length: 33}, (_, index) => ({
     chunks: [content(String(index))],
   }))})
-  assert.equal(run.attempts, 17)
+  assert.equal(run.attempts, 33)
   assert.equal(run.done, false)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /16 次/)
+  assert.match(run.output.error.message, /32 次/)
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
+})
+
+test("the continuation limit honours the maxStreamContinues setting", () => {
+  const limited = hostRun({
+    settings: {maxStreamContinues: 2},
+    attempts: Array.from({length: 3}, (_, index) => ({chunks: [content(String(index))]})),
+  })
+  assert.equal(limited.attempts, 3)
+  assert.equal(limited.output.error.code, "cursor_partial_stream")
+  assert.match(limited.output.error.message, /2 次/)
+
+  const disabled = hostRun({
+    settings: {maxStreamContinues: 0},
+    attempts: [{chunks: [content("only")]}],
+  })
+  assert.equal(disabled.attempts, 1)
+  assert.equal(disabled.output.error.code, "cursor_partial_stream")
+  assert.match(disabled.output.error.message, /0 次/)
+
+  const textual = hostRun({
+    settings: {maxStreamContinues: "3"},
+    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
+  })
+  assert.equal(textual.attempts, 4)
+
+  const invalid = hostRun({
+    settings: {maxStreamContinues: 999},
+    attempts: Array.from({length: 33}, (_, index) => ({chunks: [content(String(index))]})),
+  })
+  assert.equal(invalid.attempts, 33)
+  assert.match(invalid.output.error.message, /32 次/)
+
+  const unavailable = hostRun({
+    settingsErrors: {maxStreamContinues: {status: 503, message: "settings unavailable"}},
+    attempts: Array.from({length: 33}, (_, index) => ({chunks: [content(String(index))]})),
+  })
+  assert.equal(unavailable.attempts, 33)
+  assert.match(unavailable.output.error.message, /32 次/)
+})
+
+test("an empty successful continuation is reported distinctly and not retried", () => {
+  const run = hostRun({attempts: [
+    {chunks: [content("partial")]},
+    {chunks: [end()]},
+  ]})
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 2)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /Cursor 返回空回复/)
+  assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
+})
+
+test("an empty continuation keeps the preceding transport-cut diagnostic", () => {
+  const run = hostRun({attempts: [
+    {chunks: [content("partial")], readError: {
+      message: "peer closed connection without sending TLS close_notify", status: 502,
+    }},
+    {chunks: [end()]},
+  ]})
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 2)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /Cursor 返回空回复/)
+  assert.match(run.output.error.message, /此前断流诊断：Cursor RunSSE 读取失败（request_id=[0-9a-f-]+，总 [0-9]+ ms，空闲 [0-9]+ ms，已收 [0-9]+ 字节/)
+  assert.match(run.output.error.message, /peer closed connection without sending TLS close_notify/)
+})
+
+test("EOF continuation keeps request ID, elapsed, idle and heartbeat diagnostics", () => {
+  const run = hostRun({attempts: [
+    {chunks: [content("partial")]},
+    {chunks: [end()]},
+  ]})
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 2)
+  assert.match(run.output.error.message, /Cursor RunSSE EOF 诊断（request_id=[0-9a-f-]+，总 [0-9]+ ms，空闲 [0-9]+ ms，已收 [0-9]+ 字节，[0-9]+ 次上行心跳，距上次上行确认 [0-9]+ ms，未收到回合结束）/)
+})
+
+test("read diagnostics distinguish a silent downlink from confirmed uplink heartbeats", () => {
+  const run = hostRun({
+    settings: {maxStreamContinues: 0},
+    attempts: [{chunks: [content("partial")], eofDelay: 30_000}],
+  })
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 1)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /总 30000 ms，空闲 30000 ms，已收 [1-9][0-9]* 字节，0 次上行心跳，距上次上行确认 30000 ms/)
 })
 
 test("EOF before output or after tool calls never resumes", () => {
   const noOutput = hostRun({attempts: [{chunks: []}]})
   assert.equal(noOutput.output.error.code, "cursor_stream_eof")
+  assert.match(noOutput.output.error.message, /EOF 诊断（request_id=[0-9a-f-]+，总 0 ms，空闲 0 ms，已收 0 字节/)
   assert.ok(!noOutput.calls.includes("stream.head"))
   const tools = hostRun({attempts: [{chunks: [toolCount(2), tool("first")]}]})
   assert.equal(tools.output.error.code, "cursor_partial_stream")
   assert.equal(tools.done, false)
   assert.equal(tools.attempts, 1)
+})
+
+test("a host stream-idle timeout resumes partial text", () => {
+  const run = hostRun({attempts: [
+    {chunks: [content("partial")], readError: {status: 504, code: "timeout", message: "脚本上游响应空闲超时"}},
+    {chunks: [content("continued"), end()]},
+  ]})
+  assert.equal(run.attempts, 2)
+  assert.equal(run.done, true)
+  assert.deepEqual(run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []), ["partial", "continued"])
+})
+
+test("a read error reports elapsed, idle and received bytes for cut diagnosis", () => {
+  const run = hostRun({
+    settings: {maxStreamContinues: 1},
+    attempts: [
+      {chunks: [content("partial")], readError: {message: "error decoding response body → peer closed connection without sending TLS close_notify", status: 502}},
+      {chunks: [content("more")], readError: {message: "peer closed connection", status: 502}},
+    ],
+  })
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 2)
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /request_id=[0-9a-f-]+，总 [0-9]+ ms，空闲 [0-9]+ ms，已收 [0-9]+ 字节/)
 })
 
 test("a cancelled upstream read never starts continuation", () => {

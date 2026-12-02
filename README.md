@@ -14,18 +14,20 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | 模型 | 登录后 `AiService/AvailableModels`；常规刷新间隔 10 分钟，保留最近一次成功目录最多 7 天 |
 | 对话 | `AgentService/RunSSE` + `BidiService/BidiAppend`，走 WASM 宿主 HTTP |
 | 用量 | 套餐窗口 + On-demand（`GetHardLimit`）+ 活动赠金 grants + Grok Bot Sand |
-| 设置 | clientVersion、teamId、默认推理强度 |
+| 设置 | clientVersion、teamId、默认推理强度、断流续写上限（maxStreamContinues，默认 32） |
 | 错误 | 区分鉴权、额度耗尽、瞬时限流、上游容量及中途断流 |
 
 ## 转发行为
 
 当前使用 Cursor 的 HTTP 兼容路径，上行发给 `BidiAppend`，下行读 `RunSSE`。Cursor 的原生 `AgentService/Run` 使用 HTTP/2 双向 Connect 流，接入它需要宿主在同一请求中持续写入和读取。
 
+这两条流式 RPC 的传输协议版本由运行环境决定，插件无权选择，也无法感知或干预连接建立与切断。实测在本机环境下，活跃流会在约 31 秒被对端以无 TLS `close_notify` 的方式异常中断（非空闲超时、非心跳饥饿）。该断开发生在插件可控范围之外，插件层无法消除，只能在其发生后续写兜底，因此下文「断流续写」是降低影响的手段，不是根因修复。
+
 - 对话优先读取账号缓存，模型发现由 `models.refresh` 执行。目录暂时不可用时仍可尝试最近一次成功的模型映射。
 - 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用根据 Cursor 声明的批次收尾，调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
 - 支持 gzip Connect 帧和分片交付。请求正文限制为 4 MiB，图片等非文本内容返回请求错误。`tool_choice: none` 禁用本轮工具。`max_tokens`、`temperature`、`parallel_tool_calls`、指定工具及强制工具调用目前没有 Cursor 参数映射。
-- RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。长流依赖宿主 stream-idle 与插件自身的首包（60 秒）/空闲（90 秒）检查。
-- 宿主 reqwest/rustls 访问 `RunSSE` 时，上游常在约 30 秒切断连接（同账号下 Magpie/Node fetch 无此现象）。插件在已有输出、无工具调用时会自动开新的 RunSSE 续写，最多 16 次。若上游在帧边界关闭且未报告回合结束，也可以续写。客户端仍看到同一条流，已报告的各段 token 用量合并返回。续写复用已编码的历史消息和工具描述，减少 Wasm 计算消耗。
+- RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。插件每次重新获得执行机会时，最多每 5 秒尝试发送一次 BidiAppend 空心跳；RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。若一次宿主 `response.read()` 持续阻塞，插件代码无法并发发心跳，因此此调整是保活尝试，不保证覆盖所有断流场景。长流仍依赖宿主 stream-idle 与插件自身的首包（60 秒）/空闲（90 秒）检查。
+- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写）控制。这是将已输出文本放回上下文后的生成级续接，并非服务端断点恢复，模型可能重复或改写后续内容。客户端仍看到同一条流，各段已报告 token 用量合并返回。
 - API Key 在到期前可自动兑换新令牌。浏览器登录到期后需要重新授权。
 
 ## 构建
@@ -60,7 +62,7 @@ rustup toolchain install --no-self-update
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.1.12.zip"
+zip_path = "dist/agent2api-wasm-halo-cursor-0.1.13.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -77,12 +79,13 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.1.12
-git push origin v0.1.12
+git tag v0.1.13
+git push origin v0.1.13
 ```
 
 ## 版本摘要
 
+- **0.1.13**：断流续写上限改为可配置设置（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写），续写判定纳入宿主流空闲超时，断流错误附带 request_id、耗时、字节数与心跳诊断。
 - **0.1.12**：统一 Rust 1.100.0 和锁定构建，改用 `time` 解析用量与限流时间，CI 增加 WASM、安装包校验及标签触发的发布。
 - **0.1.11**：修复流式响应状态、工具批次收尾、BidiAppend 退避、EOF 续写及用量合并；修复登录轮询卡住、空模型目录覆盖缓存及上下文变体选择。
 - **0.1.10**：断线续写复用历史消息哈希和工具定义，区分宿主计算额度与账号用量；冒烟测试走独立路由，移除账号开关操作。
@@ -92,8 +95,7 @@ git push origin v0.1.12
 - **0.1.6**：RunSSE 空块读取增加短暂退避，避免忙等耗尽 WASM 燃料窗口。
 - **0.1.5**：模型目录明确声明不支持图片，与文本请求校验保持一致，避免图片请求被错误路由到 Cursor。
 - **0.1.4**：目录顶层声明 `supportsToolCall` 与 token 上限，避免路由组因「工具调用能力未声明」剔空成员。
-- **0.1.3**：修复流结束判定和 Max Mode 重试，支持跨帧工具批次与 gzip，移出对话中的网络目录刷新；RunSSE 传输层约 30 秒切断时自动续写；并加强重试、冒烟和构建校验。
-
-- **0.1.2**：对话按 `legacySlug` / GetUsableModels 选稳定 variant；`cli-` 客户端版本；早发响应头与 Max Mode 重试；错误 details 解析；`auto` 冒烟脚本
-- **0.1.1**：用量补齐 On-demand、活动赠金 grants、Grok Bot（`get-sand-usage-status`，aside）
-- **0.1.0**：首版——Deep Control / API Key 登录、模型目录、用量、RunSSE 对话转发与错误分类
+- **0.1.3**：修复流结束判定和 Max Mode 重试，支持跨帧工具批次与 gzip，移出对话中的网络目录刷新；增加 RunSSE 中途断开后的生成级续接；并加强重试、冒烟和构建校验。
+- **0.1.2**：对话按 `legacySlug` / GetUsableModels 选稳定 variant；`cli-` 客户端版本；早发响应头与 Max Mode 重试；错误 details 解析；`auto` 冒烟脚本。
+- **0.1.1**：用量补齐 On-demand、活动赠金 grants、Grok Bot（`get-sand-usage-status`，aside）。
+- **0.1.0**：首版——Deep Control / API Key 登录、模型目录、用量、RunSSE 对话转发与错误分类。

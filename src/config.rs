@@ -4,12 +4,14 @@ use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 /// exists under `~/.local/share/cursor-agent/versions`.
 pub const DEFAULT_CLIENT_VERSION: &str = "2026.09.26-dd393fe";
 pub const REASONING_AUTO: &str = "auto";
+/// Default retry budget for recognized RunSSE transport and host idle failures.
+pub const DEFAULT_MAX_STREAM_CONTINUES: u32 = 32;
 
 pub fn schema() -> Value {
     json!({
         "version": 1,
         "title": "Halo Cursor 设置",
-        "description": "控制客户端身份、Team 与默认推理强度；模型列表在登录后从 Cursor 目录读取。",
+        "description": "控制客户端身份、Team、默认推理强度与断流续写上限；模型列表在登录后从 Cursor 目录读取。",
         "runtime_overrides": false,
         "fields": [
             {
@@ -45,9 +47,32 @@ pub fn schema() -> Value {
                     { "value": "xhigh", "label": "xhigh" },
                     { "value": "max", "label": "max" }
                 ]
+            },
+            {
+                "key": "maxStreamContinues",
+                "label": "断流续写上限",
+                "type": "number",
+                "default": DEFAULT_MAX_STREAM_CONTINUES,
+                "minimum": 0,
+                "maximum": 256,
+                "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写。"
             }
         ]
     })
+}
+
+/// User-tunable budget for soft-continue; falls back to the compiled default
+/// when the setting is missing, blank, non-numeric or out of range.
+pub fn max_stream_continues() -> u32 {
+    let Ok(value) = sdk::settings::get("maxStreamContinues") else {
+        return DEFAULT_MAX_STREAM_CONTINUES;
+    };
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        .filter(|count| *count <= 256)
+        .map(|count| count as u32)
+        .unwrap_or(DEFAULT_MAX_STREAM_CONTINUES)
 }
 
 /// Header value Cursor expects: `cli-<yyyy.mm.dd-hash>` (Magpie/`cursor-agent`).
