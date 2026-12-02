@@ -244,4 +244,22 @@ OK: cursor/auto long chat: 46.6s one stream, 1225 content deltas, 4551 chars
 SMOKE PASS
 ```
 
+## 0.2.2 实测记录（2026-12-02 20:05–20:45）
 
+0.2.2 的真实环境证据分散在四个脚本里，下表是每一次运行的结论。全部走真实宿主 `http://127.0.0.1:3065` + 真实账号 + `cursor/auto`。
+
+| 脚本 | 规模 | 结果 | 关键数字 |
+| --- | --- | --- | --- |
+| `scripts/tool-call-test.mjs` | 12 个工具用例 | 11 通过 / 0 失败 / 1 跳过 | 单工具 7.7 s 成功；双工具 `calls=2`；大参数 1 775 字符不截断；取消后仍可用 |
+| `scripts/client-check.sh`（OpenCode v2.1.4） | 10 个任务 | **10/10 通过** | 长文 4 975 字节；`fib.js` 打印 20 行；多文件 `node main.js` 输出 5；失败测试修复后转绿；同会话第二轮工具调用；取消后可用 |
+| `scripts/concurrency-test.mjs` | 1/2/4/8 并发 + 8 并发用量查询 | 全部通过 | 每条请求 1 个诊断记录、requestId 全唯一；首字节 p50 2 956 ms / p95 3 519 ms |
+| `scripts/stability-test.mjs` | 100 短 + 20 并发 + 20 长（140 次） | 138/140（98.6%） | 长请求 49 次上游请求、2 次续接预算耗尽（如实失败）；TTFT p50 2 142 ms；资源上限命中 0 |
+| `scripts/stability-test.mjs`（对照） | 上限 5，7 次 | 7/7（100%） | 4 个长回复共 4 次续接全部修复 |
+| `scripts/smoke-local.sh`（0.2.2 产物） | 原生 20 s + 续接段 | SMOKE PASS | 原生 23.3 s 单连接 `end_frame`（attempts=1/continues=0/宿主 attempts=1）；续接段 4 次上游请求、3 次续接、5 118 字符 `end_frame` |
+
+原生 40/60/120/300 s 四个目标在 0.2.1 构建上的实测（全部 30.0 s 被上游切断）见 `docs/11` 第五节；该结论对 0.2.2 同样成立，因为差异不在插件侧。
+
+### 打包与安装（0.2.2）
+
+- `./scripts/pack.sh` 连续两次产出一致：`8a2fee79…`（同提交、同平台），换上 clean 的 build-info 后为 `2e5340322e765f745f5c3c43780cd4fe4f0e76def8422a483b901a29ae2d036d`；zip 内 wasm 与 `target/wasm32-unknown-unknown/release/agent2api_halo_cursor.wasm` 同为 `c6aa4a29c223bc5d11e19f0ebdeca25f36df75a8f9f47dc240db4c4b260d6f51`。
+- 安装到本机宿主返回 200，落盘 `~/.agent2api/plugins/agent2api-wasm-halo-cursor/0.2.2/`。
