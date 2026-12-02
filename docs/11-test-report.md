@@ -13,7 +13,7 @@
 | 真实客户端任务 | 10 | 10 通过 | `./scripts/client-check.sh` |
 | 真实并发 | 1/2/4/8 并发 + 8 并发用量查询 | 通过 | `node scripts/concurrency-test.mjs` |
 | 真实长流冒烟 | 原生 4 个目标 + 续接 1 段 | 见第五节 | `./scripts/smoke-local.sh` |
-| 长期稳定性 | 100 短 + 20 长 + 并发 | 见 `docs/15-stability-report.md` | `node scripts/stability-test.mjs` |
+| 长期稳定性 | 100 短 + 20 并发 + 20 长（140 次） | 138/140 任务成功（98.6%） | `node scripts/stability-test.mjs` |
 
 基线：0.1.13 为 14 个单测 + 1 个 WASM 集成测试；0.2.0 为 45/43；0.2.1 为 62/45；0.2.2 为 **83/64**。
 
