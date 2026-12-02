@@ -113,3 +113,38 @@ SMOKE PASS
 三次 0.2.0 冒烟汇总：TTFT 2.80 / 2.42 / 2.66 s；长流 41.5 / 49.0 / 43.6 s，均为单条流、无断流、无提前收尾。用量稳定为 2 个窗口。
 
 这证明**最终发布的产物本身**（而非仅开发中途的构建）在真实宿主 + 真实账号上可安装、可认证、可列模型、可查用量、可转发长短对话。
+
+## 最终交付产物（HEAD = b8dfe18）
+
+| 项 | 值 |
+| --- | --- |
+| git commit | `b8dfe18ac0ce2e1cd77f70f8b99eaf4db9683ef2` |
+| worktree | `clean` |
+| 包文件 | `dist/agent2api-wasm-halo-cursor-0.2.0.zip`（216 KiB，6 个条目） |
+| zip SHA256 | `832b2565e512eb1271f27a317b2e50431c23ec8ced445423de01979af2a491cb` |
+| wasm 文件 | `dist/halo-cursor.wasm`（532 KiB） |
+| wasm SHA256 | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279` |
+| zip 内容 | `pack.json`、`wasm.json`、`halo-cursor.wasm`、`assets/logo.svg`、`assets/halo-cursor.svg` |
+| 完整性 | `unzip -tq` 无错误 |
+
+**校验建议**：以 `wasm_sha256` + `build-info` 里的 `git_commit` 为权威标识；zip 的 SHA256 会随重新打包时的文件时间戳变化，仅用于校验这一次具体分发。
+
+## 交付产物的最终冒烟（HEAD = b8dfe18，即交付版本）
+
+```
+PROGRESS: 15.0s, 334 content deltas, 1242 chars
+PROGRESS: 36.7s, 782 content deltas, 3117 chars
+PROGRESS: 54.2s, 1212 content deltas, 4780 chars
+OK: plugin 0.2.0 ready
+OK: /v1/models has 50 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=34.58833333333334 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=1.90s, 1 content deltas
+OK: cursor/auto long chat: 46.8s one stream, 1212 content deltas, 4780 chars
+SMOKE PASS
+```
+
+四次 0.2.0 冒烟汇总：TTFT 2.80 / 2.42 / 2.66 / **1.90** s；长流 41.5 / 49.0 / 43.6 / **46.8** s，全部为单条流、无断流、无提前收尾；用量稳定 2 窗口。
+
+交付产物本身（`git_commit=b8dfe18`、`worktree=clean`）已在真实宿主 + 真实账号上完成安装、认证、模型列举、目录刷新、用量查询、短对话与 46.8 秒长流转发。
