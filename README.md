@@ -37,6 +37,10 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/01-baseline-audit.md](docs/01-baseline-audit.md) | 基线审查：构建测试基线、模块职责、主链路、宿主能力限制 C-01–C-08 |
 | [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：24 个问题的证据行号、需求条款、修法与状态 |
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
+| [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
+| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：59 单测 + 44 集成测试分布、A/B 对照、问题与测试对照 |
+| [docs/12-before-after.md](docs/12-before-after.md) | 整改前后对照与兼容性确认 |
+| [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
 | docs/03–08 | 各阶段实施记录（流式状态、续接工具、协议模型认证用量、资源诊断、工程结构） |
 

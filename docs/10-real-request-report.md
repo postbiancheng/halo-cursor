@@ -63,12 +63,12 @@ SMOKE PASS
 
 | 文件 | 大小 | SHA256 |
 | --- | --- | --- |
-| `dist/agent2api-wasm-halo-cursor-0.2.0.zip` | 216 KiB | `abd6259a95126a3a16850753093a1e11c3866b192239a7988a88bd9056cacd8f` |
-| `dist/halo-cursor.wasm` | 532 KiB | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279` |
+| `dist/agent2api-wasm-halo-cursor-0.2.0.zip` | 216 KiB | 见下方说明（随重新打包变化） |
+| `dist/halo-cursor.wasm` | 532 KiB | `7f4ee03bf89062902c4150db5c5db34654a57e23a585ce54a06d9602e1e62279`（恒定） |
 
-构建来源：`git_commit=24f2133ed6ab6a60489a7ff75945da8cce99005e`、`worktree=clean`（记录在 `dist/agent2api-wasm-halo-cursor-0.2.0.zip.build-info`）。
+构建来源记录在 `dist/agent2api-wasm-halo-cursor-0.2.0.zip.build-info`（含 `git_commit`、`worktree`、`wasm_sha256` 三行）。
 
-> **关于可复现性**：`scripts/pack.sh` 用 `zip -X` 打包，但 zip 仍会记录各条目的文件修改时间，因此**每次重新打包 zip 的 SHA256 都会变化**，而 `halo-cursor.wasm` 的 SHA256 恒定。校验产物完整性时以 **wasm 哈希 + build-info 里的 git_commit** 为准；zip 哈希只用于校验某一次具体分发。这是构建脚本的已知限制，未在本轮修改（改动 `pack.sh` 会让已发布产物的校验方式变化，超出本次整改范围）。
+> **关于可复现性**：`scripts/pack.sh` 用 `zip -X` 打包，但 zip 仍会记录各条目的文件修改时间，因此**每次重新打包 zip 的 SHA256 都会变化**，而 `halo-cursor.wasm` 的 SHA256 恒定。校验产物完整性时以 **wasm 哈希 + build-info 里的 `git_commit`** 为准；zip 哈希只用于校验某一次具体分发（`dist/` 被 `.gitignore` 忽略，产物本身不进版本库）。这是构建脚本的已知限制，未在本轮修改——改动 `pack.sh` 会让已发布产物的校验方式变化，超出本次整改范围，已列入「未解决问题」。
 
 ## 复现方式
 

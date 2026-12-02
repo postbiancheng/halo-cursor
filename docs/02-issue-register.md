@@ -183,7 +183,7 @@ Err(error) if !max_mode && !out.started
 ## 八、工程与测试（需求 13.x、15.x、16.x）
 
 ### P0-22 `chat.rs` 与 `proto.rs` 零单测
-**状态**：`FIXED`（阶段五）。`proto.rs` 新增 8 个帧解码/字段解析单测（帧长越界、批次越界、wire 标志、半帧保留、字段号越界、变长整数截断、非 UTF-8 替换、零长结束帧）。当前单测分布：`stream.rs` 19、`proto.rs` 8、`chat.rs` 5、`usage.rs` 5、`models.rs` 5、`client.rs` 3、`auth.rs` 1、`codes.rs` 4、`errors.rs` 4，共 56 个。
+**状态**：`FIXED`（阶段五）。`proto.rs` 新增 8 个帧解码/字段解析单测（帧长越界、批次越界、wire 标志、半帧保留、字段号越界、变长整数截断、非 UTF-8 替换、零长结束帧）。当前单测分布：`stream.rs` 19、`proto.rs` 8、`chat.rs` 5、`usage.rs` 6、`models.rs` 5、`codes.rs` 5、`errors.rs` 4、`client.rs` 3、`diagnostics.rs` 3、`auth.rs` 1，共 **59** 个。
 - **证据**：两文件均无 `#[cfg(test)]`
 - **问题**：最复杂的两个模块完全没有回归保护。上文列出的 P0-01、P0-02、P0-10、P0-11 全在这两个文件里，改了无法验证。
 - **需求条款**：15.1
