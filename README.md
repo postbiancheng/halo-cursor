@@ -35,12 +35,15 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | 文档 | 内容 |
 | --- | --- |
 | [docs/01-baseline-audit.md](docs/01-baseline-audit.md) | 基线审查：构建测试基线、模块职责、主链路、宿主能力限制 C-01–C-08 |
-| [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：24 个问题的证据行号、需求条款、修法与状态 |
+| [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：33 个问题的证据行号、需求条款、修法与状态 |
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
 | [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
-| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：62 单测 + 45 集成测试分布、A/B 对照、问题与测试对照 |
+| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：83 单测 + 64 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
 | [docs/12-before-after.md](docs/12-before-after.md) | 整改前后对照与兼容性确认 |
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
+| [docs/14-production-review.md](docs/14-production-review.md) | 0.2.2 复核报告：25 项整改逐项复核、N-02…N-09 新发现、测试有效性审计 |
+| [docs/15-stability-report.md](docs/15-stability-report.md) | 长期稳定性报告：任务成功率、首字延迟、断流率、续接成功率、错误分布 |
+| [docs/16-resource-limits.md](docs/16-resource-limits.md) | 资源上限与内存语义：每处缓冲的上限、实测线性内存、能证明什么与不能证明什么 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
 | docs/03–08 | 各阶段实施记录（流式状态、续接工具、协议模型认证用量、资源诊断、工程结构） |
 
@@ -62,7 +65,23 @@ rustup toolchain install --no-self-update
 ./scripts/smoke-local.sh
 ```
 
-脚本默认使用 `cursor/auto`，该路由组应仅包含 Halo Cursor 的 `auto` 模型。可用 `HALO_CURSOR_SMOKE_MODEL` 指定实例上对应的路由组。脚本通过请求记录分别核对短测和长测的提供商和账号。两条流都必须收到正文、结束原因和 `[DONE]`。长流从第一条到最后一条正文增量默认至少 40 秒，可用 `HALO_CURSOR_AUTO_LONG_SECONDS` 调整。脚本记录首个正文的耗时。
+脚本默认使用 `cursor/auto`，该路由组应仅包含 Halo Cursor 的 `auto` 模型。可用 `HALO_CURSOR_SMOKE_MODEL` 指定实例上对应的路由组。
+
+冒烟分两段，语义不同：
+
+- **原生单连接长流**：临时把 `maxStreamContinues` 设为 0，逐个目标断言插件 `attempts==1`、`continues==0`、宿主未重试。目标由 `HALO_CURSOR_NATIVE_DURATIONS` 指定（默认 `40 60 120 300`，显式传空串可跳过）。实测四个目标都会在约 30 秒被上游切断（第三方连接寿命），脚本以退出码 3 报告「原生长流未验证」，不打印通过。
+- **生成级续接**：把上限设为 5，确认真实切断被续接修复，并报告用了多少次。
+
+退出码：0 全通过、1 硬失败、3 原生单连接长流未达成（如实标记）。
+
+其他真实环境脚本：
+
+```bash
+node scripts/tool-call-test.mjs      # 真实工具调用：单/多/多轮/大参数/取消等 12 个用例
+./scripts/client-check.sh            # 真实客户端任务：OpenCode 在隔离目录完成 10 个任务
+node scripts/concurrency-test.mjs    # 1/2/4/8 并发：请求串扰、诊断归属、用量查询并发
+node scripts/stability-test.mjs      # 长期稳定性：规模可配置并有请求上限
+```
 
 离线回归可用 `cargo test --locked`，构建 WASM 后运行 `node --test tests/forward-wasm.mjs`。
 
@@ -75,7 +94,7 @@ rustup toolchain install --no-self-update
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.2.1.zip"
+zip_path = "dist/agent2api-wasm-halo-cursor-0.2.2.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -92,12 +111,13 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.2.1
-git push origin v0.2.1
+git tag v0.2.2
+git push origin v0.2.2
 ```
 
 ## 版本摘要
 
+- **0.2.2**：生产稳定性完善。复核 25 项整改并修掉 8 个新缺陷（4 个 P0）：宿主错误分类枚举越界、工具批状态被重置、零产出断流直接失败（改为重放同一请求）、MCP 握手被计为被拒工具调用；另有续接预算死配置、诊断在真实宿主不可读（改为随调用方流下发）、结构化输出被续接、续接正文重复。资源上限统一为 `cursor_plugin_resource_limit`，故意中止不再被改写成 `cursor_partial_stream`。新增真实工具调用（12 用例）、OpenCode 客户端任务（10 项）、1/2/4/8 并发、可配置规模长期稳定性四个脚本，冒烟拆成原生/续接两段。新增 83 个单测与 64 个 WASM 集成测试。
 - **0.2.1**：修复宿主契约违例——`classify` 的 `upstream_code` 此前输出 gRPC 状态**名字**（空串时触发宿主 `invalid type: string "", expected i64`，整条分类被丢弃、真实错误被覆盖并重试 3 次），现改为数字码或 `null` 并透传 `reset_at`；启用单次生成 10 分钟时间预算，仅作续接闸门、绝不当下载超时；打包脚本改为可复现 zip。新增 62 个单测与 45 个 WASM 集成测试。
 - **0.2.0**：稳定性整改版，不加功能。流式状态拆为五类类型化状态（会话/单次尝试/续接/工具调用/用量），首包超时改为每次上游请求独立计时，心跳失败独立记账不再等同业务失败；六类期限彼此独立，结束原因收敛为 11 种枚举经单一决策函数判定，不再用补发 `[DONE]` 掩盖异常；续接上限默认 32→2、上限 5，续接前校验请求体大小并按增量回填上下文；工具批只认声明计数、参数解析失败不再回退 `{}`、工具 ID 确定性生成；proto 字段号集中管理，单实例内存上界经编译期断言；错误码收敛为 13 类 21 个常量；模型不再静默替换（未知模型原样转发并附 `notice`），Max Mode 与 Grok Bot 用量查询改为显式设置（默认关闭），JWT 过期判断降级为提示并以 401 为权威；用量查询区分「未查询」「查询失败」「额度耗尽」；新增请求级诊断环 `admin.action: diagnostics.recent`；新增 59 个单测与 44 个 WASM 集成测试。
 - **0.1.13**：断流续写上限改为可配置设置（`maxStreamContinues`，默认 32，范围 0–256，0 表示不续写），续写判定纳入宿主流空闲超时，断流错误附带 request_id、耗时、字节数与心跳诊断。

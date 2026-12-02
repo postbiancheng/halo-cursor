@@ -94,17 +94,22 @@ POST conversation(body)
 
 ## 七、资源约束
 
-`wasm.json`：`memory_mib = 128`，`concurrency = 8` → 单实例份额 16 MiB。`proto.rs` 用编译期断言锁死：
+`wasm.json`：`memory_mib = 128`，`concurrency = 8`。**不要据此推导单实例真实上限**：宿主与 SDK 都没有给出 `memory_mib` 与并发的精确语义（C-10），本插件只把它当声明预算。真实做法是每个入口都有显式上限，并在测试里实测线性内存（`docs/16`）。`proto.rs` 的编译期断言只是防止常量被改坏的护栏：
 
 ```rust
 const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTES);
 ```
 
-即「原始帧 + 解压副本 + 解码批次」三重占用不超过单实例份额。改动任一上限都会在编译期失败，必须同时复核另外两个。
+即「原始帧 + 解压副本 + 解码批次」三重占用不超过声明的单实例预算。改动任一上限都会在编译期失败，必须同时复核另外两个。这不是内存占用测试：3 MiB 请求后实测线性内存为 28.6 MiB，且重复请求不增长。
 
 ## 八、诊断
 
-宿主没有日志通道（能力限制 C-02）。替代方案：每次请求把 `Record { request_id, model, attempts, continues, received_bytes, heartbeats, elapsed_ms, outcome, code, head_sent }` 写入 session 存储里的环形缓冲（容量 20、TTL 24 小时），通过 `admin.action: diagnostics.recent` 读回。记录不含凭证、提示词、工具参数、回复正文。写失败被显式吞掉——这是全仓库唯一允许吞错的地方，因为诊断不能影响请求本身。
+宿主没有日志通道（能力限制 C-02），且 session 存储不跨 dispatch 共享（C-09），所以诊断有两条通道：
+
+1. **随调用方的流下发**（权威通道）：每次请求结束时把 `Record` 作为 SSE 注释 `: halo-cursor-diagnostics {json}` 写进响应流，成功与失败都写。真实客户端会忽略注释，测试与脚本可以解析，因此「这次请求用了几次上游请求、续接几次、为什么结束」对调用方可见。
+2. **session 环形缓冲**（同实例内可读）：容量 20、TTL 24 小时，通过 `admin.action: diagnostics.recent` 读回；`usage.query` 的快照在桩宿主里可用，在真实宿主里读不到（C-09），不作为证据来源。
+
+`Record` 字段：`request_id`、`model`、`attempts`（上游实际请求次数）、`continues`、`received_bytes`、`heartbeats`/`heartbeat_failures`、`tool_calls`、`token_refreshes`、`max_mode_switches`、`head_ms`/`first_text_ms`/`last_text_ms`（`output_ms` 派生）、`elapsed_ms`、`outcome`、`code`、`end_reason`、`head_sent`、`recovery_waits_ms`、`partial`。不含凭证、提示词、工具参数、回复正文。写失败被显式吞掉——这是全仓库唯一允许吞错的地方，因为诊断不能影响请求本身。
 
 ## 九、修改指南
 
@@ -116,3 +121,26 @@ const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTE
 | 调整帧/批次上限 | `proto.rs` | 编译期断言会拦住不自洽的改动 |
 | 新增设置项 | `config.rs::schema` + 读取函数 | 默认值必须是最保守的那个 |
 | 新增 host 调用 | 先查 SDK 与 `wasm.json.requires` | 不要依赖未声明的能力 |
+
+## 十、0.2.2 结构复核
+
+按生产计划 §11，先量职责再决定是否拆分。当前 `src/` 共 7 300 行左右：
+
+| 文件 | 行数量级 | 职责 | 是否可独立拆分 |
+| --- | --- | --- | --- |
+| `src/chat.rs` | 1 630 | 转发状态机：请求体转换、上游请求编排、帧处理、工具批、续接决策落地 | 否：这四件事共享同一份会话/尝试/批次状态，拆开只能靠大量参数传递 |
+| `src/stream.rs` | 1 000 | 纯状态类型与结束判定（不碰 SDK） | 已独立 |
+| `src/usage.rs` | 870 | 用量查询与解析 | 已独立 |
+| `src/models.rs` | 720 | 模型目录与解析 | 已独立 |
+| `src/errors.rs` | 650 | 分类、错误信封、重试策略 | 已独立 |
+| `src/proto.rs` | 450 | Connect 帧与 protobuf 编解码 | 已独立 |
+| `src/auth.rs` | 390 | 认证与账号视图 | 已独立 |
+| `src/client.rs` | 310 | 上游 URL、头部、读取退避 | 已独立 |
+| `src/codes.rs` / `proto_fields.rs` / `diagnostics.rs` / `config.rs` / `lib.rs` | 260 / 150 / 285 / 160 / 180 | 错误码、字段号、诊断、设置、方法表 | 已独立 |
+
+本轮只做「清理」不做「为拆分而拆分」：
+
+- 删除 `proto::Field.wire`（只写不读）与 `usage::OnDemand::{Disabled,Unavailable}` 里的 `used_dollars`（这两个状态下没有诚实的金额可报，改成类单元变体）。
+- 删除 `ToolCallState::ready()` 这个「调用只为副作用」的方法，改为不改状态的 `settled()`（N-03）。
+- 删除 `Timeouts.tool_count_wait_ms`、`client::agent_url`/`AGENT_FALLBACK` 等无读点代码（0.2.0/0.2.1 已清理）。
+- `chat.rs` 内部已按「请求转换 / 传输 / 帧处理 / 工具批 / 落地决策」分段并附注释；进一步拆文件需要先引入一个显式的 `Generation` 结构，属于下一轮的重构，不在本轮「不加功能、不冒险」的边界内。

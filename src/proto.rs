@@ -57,8 +57,6 @@ impl Pb {
 #[derive(Clone)]
 pub struct Field {
     pub num: u32,
-    #[allow(dead_code)]
-    pub wire: u8,
     pub n: u64,
     pub data: Vec<u8>,
 }
@@ -106,7 +104,6 @@ pub fn checked_fields(input: &[u8]) -> Result<Vec<Field>, &'static str> {
         let wire = (key % 8) as u8;
         let mut field = Field {
             num,
-            wire,
             n: 0,
             data: Vec::new(),
         };

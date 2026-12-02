@@ -1,4 +1,4 @@
-# 未解决问题与能力限制清单（0.2.1）
+# 未解决问题与能力限制清单（0.2.2）
 
 本文件如实列出**本轮整改后仍然存在**的问题。区分三类：
 
@@ -13,13 +13,16 @@
 | 编号 | 限制 | 影响 | 现有降级 | 依据 |
 | --- | --- | --- | --- | --- |
 | C-01 | SDK 无并发读接口，`Response::read()` 是单连接串行阻塞读 | 无法做真正独立的异步心跳线程 | 心跳与读循环在同一循环内，但**独立记账**：失败不立即判死，连续超过阈值才判流死 | `sdk/src/http.rs:246-253` |
-| C-02 | SDK 无日志类 host 方法 | 无法输出结构化运行日志 | 诊断环形缓冲写入宿主 session 存储（容量 20 / TTL 24 h），通过 `admin.action: diagnostics.recent` 读回 | `sdk/src/lib.rs` 方法表 |
+| C-02 | SDK 无日志类 host 方法 | 无法输出结构化运行日志 | 每次请求把 `Record` 作为 SSE 注释 `: halo-cursor-diagnostics {json}` 发给调用方（成功与失败都发），同时保留 session 环形缓冲供 `admin.action` 读回 | `sdk/src/lib.rs` 方法表；`docs/14` N-06 |
 | C-03 | 宿主不提供请求级取消回调，只能观察到上游 499 | 用户取消依赖上游状态码 | 499 映射为 `cursor_cancelled`（不再变成 502） | 实测 |
 | C-04 | Grok Bot 用量只在 `cursor.com` 网页接口，无 `api2.cursor.sh` 等价接口 | 要查该额度就必须带 cookie 请求网站域名 | 改为默认关闭的 `sandUsageLookup` 开关；关闭时不发请求，并在 `skippedSources` 标注 | 需求 9.2 |
 | C-05 | 上游 Cursor 的 proto 定义非公开，字段号靠逆向 | 字段号可能与未来上游变化脱节 | 字段号集中到 `src/proto_fields.rs`，单点可改 | 需求 7.1 |
-| C-06 | 无 WASM 级内存/CPU 计量接口 | 无法在运行时精确自检内存占用 | 用编译期断言约束单实例预算：`MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTES` | 需求 12 |
+| C-06 | 无 WASM 级内存/CPU 计量接口 | 插件读不到宿主 RSS，也无法在运行时自检 | 两层自证：入口处显式上限（`docs/16`），以及测试里实测 `instance.exports.memory.buffer.byteLength`（3 MiB 请求后恒为 28.6 MiB）。不把编译期断言或声明值当内存占用测试 | 需求 12 / §8 |
 | C-07 | `session.*` 属 ABI 基础通道，`wasm.json` 的 `requires` 无需声明 | — | 已核对 SDK 源码与同级插件（halo-codex、trae），确认非契约缺口 | 阶段六复核 |
 | C-08 | `origins` 与 `allowed_hosts` 语义不同 | 收紧 origins 不影响登录跳转 | `origins` 只列插件自身发请求的 2 个域名；`allowed_hosts` 保留 4 项供宿主登录 UI 约束浏览器跳转 | 阶段六复核 |
+| C-09 | 宿主 session 存储不跨 dispatch 共享 | 插件写进 session 的诊断环，另一次调用（如 `usage.query`）读不到 | 诊断改为随调用方自己的流下发（C-02 的 SSE 注释）；`usage.query` 里的快照只在同实例场景有意义 | 实测：6 次真实对话后 8 次 `usage.query` 恒为 `clientRequests=0` |
+| C-10 | `memory_mib` / `concurrency` 无契约文档 | 无法据此推导单实例真实上限 | 只把 `memory_mib` 当声明预算，不除以并发；插件用自身缓冲上限 + 实测线性内存自证（`docs/16`） | SDK checkout 中除 manifest 外无 `memory_mib` 说明 |
+| C-11 | Cursor 上游每条连接寿命约 30 s | 单条流无法承载长时间生成 | 生成级续接作为一等机制（预算 0–5、有界退避、去重裁剪、计费可见）；原生单连接长流在冒烟里如实标为 UNMET | 4 个目标各 1 次，全部在 30.0 s 被 `peer closed TLS close_notify` 切断 |
 
 ## B. 有意的行为取舍（修了，但代价明确）
 
@@ -31,6 +34,8 @@
 | Grok Bot 用量查询 | 默认查询 | 默认**不查**（`sandUsageLookup=false`） | 默认看不到该额度 | 需求 9.2：不在无必要时向网站域名发送凭证 |
 | 续写上下文回填 | 每轮 push 完整 partial 文本 | 只 push `continued_from` 之后的**增量** | — | 需求 4.5：防上下文膨胀 |
 | 仅推理后断流 | 会续接 | 默认**不续接** | 推理中断时更早失败 | 需求 4：仅推理后默认禁止续接 |
+| 零产出断流 | 直接 502 | 重放同一请求（不是续接：不折叠上下文、不加续写提示、`continues` 不变），受 attempt 预算约束 | 同一个慢首包请求最多被上游消耗 `max_continues+1` 次 | 上游 30 s 断连让「什么都没产出」成为常态，直接失败会使慢思考请求必然失败 |
+| 续接默认值 2 与实测需求的差距 | — | 默认 2（需求 4.2 指定）、上限 5 | 一次 6 779 字符的真实回复需要 **4 次续接（5 次上游请求）**；默认值下同样回复会在约 4 000 字符处如实报 `cursor_partial_stream` | 偏好编码智能体长任务应把 `maxStreamContinues` 调到 5；0.2.2 起错误消息直接给出该建议 |
 
 ## C. 未做 / 超出范围
 
@@ -39,6 +44,9 @@
 | 单实例内并发 | 未测试也未支持 | 宿主按 `concurrency: 8` 起**多实例**，单实例内并发不在 ABI 契约内 |
 | 登录流程端到端自动化 | 未做 | 需要人工在浏览器完成 OAuth，无法自动化；`allowed_hosts` 已保留完整清单 |
 | 真实上游异常路径 | 无法按需复现 | 31 秒 close_notify、容量错误、Max Mode 错误都是概率性的；由桩测试覆盖，已在 `docs/10` 明确区分「真实已验证」与「仅桩验证」 |
+| 批内断流（真实上游） | `scripts/tool-call-test.mjs` 里标记为 SKIP | 无法在真实上游的指定时刻注入切断；确定性覆盖在 `tests/forward-wasm.mjs` |
+| DSH 桌面客户端任务验收 | 未做 | 本机没有可脚本化的 `dsh` CLI，桌面端需要人工操作；同一 HTTP 契约已由 OpenCode v2.1.4 与三个真实脚本覆盖 |
+| 单实例内并发 | 未做 | 宿主按 `concurrency: 8` 起多实例；真实并发脚本验证的是 1/2/4/8 个并行客户端请求 |
 | 图片能力 | `capabilities.images = false` | 上游对话协议未提供图片输入通路，本轮不改协议 |
 
 ## D. 与需求的偏差说明
@@ -47,12 +55,27 @@
 | --- | --- | --- |
 | 3.3「不得 busy-poll 烧 fuel」 | 已核对 `client::back_off_empty_read` 用 `sdk::sleep` 指数退避 50 ms→1000 ms | 无偏差 |
 | 3.3「SDK 不支持并发读写时不得声称真异步心跳」 | 文档与代码注释均写明「心跳与读循环串行，仅记账独立」 | 无偏差，未声称异步 |
-| 12「128 MiB 资源上限」 | 用 `MEMORY_BUDGET_MIB / MAX_CONCURRENCY` 推导单实例 16 MiB 并用编译期断言约束 | 无偏差 |
+| 12「128 MiB 资源上限」 | 不再用「声明值 ÷ 并发」推导上限（C-10）；改为入口显式上限 + 实测线性内存 28.6 MiB 稳定 | 无偏差，且不再把编译期断言称为内存测试 |
 | 13「请求级诊断日志」 | 因 C-02 无日志通道，降级为诊断环形缓冲 | **降级**，已如实标注，未说成日志 |
 
+
+## G. 0.2.2 新增修复（0.2.1 之后发现，详见 docs/14 与本文件 F 节格式）
+
+| 项 | 问题 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| **N-02（P0）** | `errors::classify` 的 `kind` 越出宿主四变体枚举（`quota_limited/token_expired/content_blocked/fatal`），宿主丢掉整份分类并显示解析错误 | `host_kind()` 映射 + `host_view()` 只输出宿主反序列化的 5 个字段；`policy()` 另带 `detailKind` | 单测 3 项；真实 502 不再出现「无法解析」 |
+| **N-03（P0）** | `ToolCallState::ready()` 重置状态，使全部被拒的工具批重新打开续接闸门（P0-07 回归） | 删除 `ready()`，改 `settled()`；无工具可发时返回 `cursor_tool_calls_unavailable` 而非谎报 `finish_reason=tool_calls` | 集成用例 + 真实工具套件 |
+| **N-04（P0）** | 零产出的传输切断被当终态，慢首包请求必然 502 | `EndDecision::Restart`：调用方什么都没收到时重放同一请求，不折叠上下文、不加续写提示 | 5 个单测 + 2 个集成用例；真实单工具回合由 502 变为成功 |
+| **N-05（P1）** | `max_attempts` 恒为 3，配置 5 实际只给 3 次（死配置） | `max_attempts = min(max_continues + 1, 8)` | 单测 + 集成用例 |
+| **N-06（P1）** | 真实宿主读不到诊断环（C-09） | 诊断随调用方的流以 SSE 注释下发，成功与失败都发 | 3 个集成用例；真实切断请求仍带记录 |
+| **N-07（P1）** | 结构化输出（`response_format`）也被续接，可能破坏 JSON | `RecoveryState::restricting(structured)` 直接拒绝续接 | 单测 + 集成用例 |
+| **N-08（P1）** | 续接后重复上半段正文 | `stream::trim_overlap` 按最长重叠前缀裁剪（≥8 字节、UTF-8 边界） | 单测 2 项 + 集成用例 |
+| **N-09（P0）** | MCP 目录握手被计为「已应答的工具调用」，模型还没给出调用就被判「全被拒」 | `handle_exec` 三态 `ExecOutcome::Call/Served/Refused`，只有 `Refused` 累加 `answered` | 集成用例 2 项；真实单工具回合恢复 200 |
+| 资源码（§8） | 请求体/帧超限只报 CONNECT_PROTOCOL 或裸 413，调用方无法区分「上游坏了」与「超出本实例缓冲」 | 两处改为 `cursor_plugin_resource_limit`，消息带真实上限 | 3 个新集成用例 + 1 个线性内存用例 |
+| 故意中止被改名（§11） | 首字节之后任何错误都被重写成 `cursor_partial_stream`，资源上限与非法工具参数的真实原因被抹掉 | 资源上限、非法工具参数、工具全被拒保留自己的码 | 集成用例 |
 ## E. 结论
 
-- 24 个已确认问题全部修复，无未处理的 P0。
+- 33 个已确认问题（0.1.13 基线 24 + 0.2.1 追加 1 + 0.2.2 复核追加 8）全部修复，无未处理的 P0。
 - A 类 8 项是第三方限制，全部有明确降级方案且已在文档中如实标注，未把降级说成根因修复。
 - B 类 6 项是有意取舍，代价逐条写明。
 - C 类 4 项未做，原因逐条写明。

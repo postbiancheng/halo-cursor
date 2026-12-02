@@ -144,14 +144,11 @@ enum OnDemand {
     Unlimited {
         used_dollars: f64,
     },
-    Disabled {
-        #[allow(dead_code)]
-        used_dollars: f64,
-    },
-    Unavailable {
-        #[allow(dead_code)]
-        used_dollars: f64,
-    },
+    // No dollar figures are reported for these two states: the upstream either
+    // forbids on-demand spend or the query failed, so there is nothing honest to
+    // show. The variants are unit-like on purpose.
+    Disabled,
+    Unavailable,
 }
 
 fn on_demand_of(data: &Value, hard: Option<&Value>) -> OnDemand {
@@ -168,7 +165,7 @@ fn on_demand_of(data: &Value, hard: Option<&Value>) -> OnDemand {
                 mine_dollars: None,
             })
         } else {
-            Some(OnDemand::Disabled { used_dollars })
+            Some(OnDemand::Disabled)
         }
     });
 
@@ -186,7 +183,7 @@ fn on_demand_of(data: &Value, hard: Option<&Value>) -> OnDemand {
                 || number(h.get("hardLimit")).unwrap_or(0.0).partial_cmp(&0.0)
                     != Some(std::cmp::Ordering::Greater);
             if blocked {
-                return OnDemand::Disabled { used_dollars };
+                return OnDemand::Disabled;
             }
         }
         let pool = number(s.and_then(|v| v.get("pooledLimit"))).unwrap_or(0.0);
@@ -201,16 +198,16 @@ fn on_demand_of(data: &Value, hard: Option<&Value>) -> OnDemand {
         return if hard.is_some() {
             OnDemand::Unlimited { used_dollars }
         } else {
-            OnDemand::Unavailable { used_dollars }
+            OnDemand::Unavailable
         };
     }
 
     if hard.is_none() {
-        return own.unwrap_or(OnDemand::Unavailable { used_dollars });
+        return own.unwrap_or(OnDemand::Unavailable);
     }
     let h = hard.unwrap();
     if boolish(h.get("noUsageBasedAllowed")).unwrap_or(false) {
-        return OnDemand::Disabled { used_dollars };
+        return OnDemand::Disabled;
     }
     let limit = number(h.get("hardLimit")).unwrap_or(0.0);
     if limit >= 2_147_483_647.0 {
@@ -223,7 +220,7 @@ fn on_demand_of(data: &Value, hard: Option<&Value>) -> OnDemand {
             mine_dollars: None,
         }
     } else {
-        OnDemand::Disabled { used_dollars }
+        OnDemand::Disabled
     }
 }
 

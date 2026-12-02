@@ -2,6 +2,39 @@
 
 本文件记录 Halo Cursor 插件的版本变更。格式参考 Keep a Changelog，版本号遵循语义化版本。
 
+## [0.2.2] - 2026-12-02
+
+生产稳定性完善版：复核 0.1.13 基线以来的 25 项整改，修掉复核中发现的 8 个新缺陷（4 个 P0）与 2 处错误分类问题，并把真实环境验证补齐到工具调用、真实客户端任务、并发与长期稳定性。**不新增功能**。
+
+### 修复
+
+- **N-02（P0）宿主分类枚举越界**：`classify` 的 `kind` 只有 11 个内部取值，而宿主只接受 `quota_limited`/`token_expired`/`content_blocked`/`fatal` 四个变体，越界时宿主丢弃整份分类并显示「插件返回的错误分类无法解析」。现由 `host_kind()` 映射、`host_view()` 只输出宿主反序列化的 5 个字段，精确 kind 另以 `detailKind` 携带。
+- **N-03（P0）工具批状态被重置**：`ToolCallState::ready()` 在「上游声明了计数、插件全部拒绝」时清空状态，使 `touched()` 转假并重新打开续接闸门（与 0.2.0 的 P0-07 相反）。删除该副作用方法，改为不改状态的 `settled()`；无工具可发时返回 `cursor_tool_calls_unavailable`，不再用 `finish_reason=tool_calls` 撒谎。
+- **N-04（P0）零产出断流直接失败**：调用方什么都还没收到时，原实现直接 502。上游每条连接只有约 30 秒寿命，这让「思考时间长于 30 秒」的请求必然失败。新增 `EndDecision::Restart`：重放同一请求（不折叠上下文、不加续写提示、`continues` 不加），受 attempt 预算约束。
+- **N-09（P0）MCP 握手被当成被拒工具调用**：`handle_exec` 的 `Option<Value>` 把「插件自己应答的 MCP 目录握手」和「无法执行的工具」混为 `None`，调用点据此给 `answered` 加一，使模型还没来得及给出调用就被判「整批被拒」。改为三态 `ExecOutcome::Call / Served / Refused`。
+- **N-05（P1）`max_attempts` 死配置**：恒为 3，设置 5 实际只给 3 次。现由续接预算派生：`min(max_continues + 1, 8)`。
+- **N-06（P1）真实宿主读不到诊断**：宿主 session 存储不跨 dispatch 共享（C-09），`usage.query` 透传只在桩宿主成立。诊断改为随调用方自己的流以 SSE 注释 `: halo-cursor-diagnostics {json}` 下发，成功与失败两条路径都发。
+- **N-07（P1）结构化输出被续接**：带 `response_format` 的请求现在明确禁止续接，切断按 `cursor_partial_stream` 失败，不会把 JSON 拼坏。
+- **N-08（P1）续接正文重复**：`stream::trim_overlap` 按最长重叠前缀（≥8 字节、UTF-8 边界对齐）裁掉重发段。
+- **资源上限错误码**：请求体超限（413）与 Connect 帧/批次超限（502）此前分别是裸 413 和 `cursor_connect_protocol`，现在统一为 `cursor_plugin_resource_limit` 并在消息里给出真实上限。
+- **故意中止被改名**：首字节之后任何错误都被重写成 `cursor_partial_stream`，资源上限与非法工具参数的真实原因被抹掉；现在这三类保留自己的错误码。
+- **续接预算提示**：预算耗尽导致的截断，错误消息直接给出「把 `maxStreamContinues` 调到上限 5 后重试」的建议——实测一次 6 779 字符的真实回复需要 4 次续接。
+
+### 测试与验证
+
+- 单元测试 83 项（+21）、WASM 集成测试 64 项（+19），格式与双目标 clippy 干净。
+- 新增 `scripts/tool-call-test.mjs`（真实工具调用，12 用例）、`scripts/client-check.sh`（OpenCode v2.1.4 真实任务，10 项）、`scripts/concurrency-test.mjs`（1/2/4/8 并发）、`scripts/stability-test.mjs`（可配置规模的长期稳定性）。
+- `scripts/smoke-local.sh` 拆成「原生单连接长流」与「生成级续接」两段：前者在 `maxStreamContinues=0` 下断言 `attempts==1`、`continues==0`、宿主 `attempts==1`，实测四个目标全部在 30.0 s 被上游切断，脚本以退出码 3 如实报告未达成，而不是打印通过；后者在真实切断下由 4 次续接修复（`attempts=5`，`end_frame`）。
+
+### 文档
+
+- 新增 `docs/14-production-review.md`（25 项整改逐项复核 + N-02…N-09）、`docs/16-resource-limits.md`（内存语义与资源上限实测）、`docs/15-stability-report.md`（长期稳定性报告）。
+- `docs/02-issue-register.md` 汇总更新为 33 项（P0 13 / P1 16 / P2 4）；`docs/13-open-issues.md` 增至 A 类 11 项、B 类 8 项、C 类 7 项。
+
+### 已知限制
+
+- 上游每条连接约 30 秒寿命（C-11）：40/60/120/300 秒的原生单连接长流**无法验证**，长任务依赖生成级续接；默认续接上限 2 只能覆盖约 3 次上游请求，长回复应把 `maxStreamContinues` 调到 5。
+- 真实上游的批内断流无法注入；DSH 桌面端没有可脚本化 CLI，桌面任务验收未做。两项均在 `docs/13` 标注。
 ## [0.2.1] - 2026-12-02
 
 修复一个宿主契约违例，并追平 0.2.0 遗留的两项跟进。仍不新增功能。

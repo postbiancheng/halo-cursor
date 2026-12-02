@@ -312,7 +312,7 @@ test("a runaway upstream hits the reply buffer bound instead of growing forever"
   assert.equal(run.done, false)
 })
 
-test("repeated large requests keep the module memory bounded", () => {
+test("repeated large requests keep the module memory bounded", (t) => {
   const run = hostRun({
     body: {
       model: "auto",
@@ -338,6 +338,7 @@ test("repeated large requests keep the module memory bounded", () => {
   assert.ok(after[0] > 0)
   assert.ok(after[0] < 48 * 1024 * 1024, "first run grew to " + after[0])
   assert.ok(after[2] <= after[0] * 2, "memory kept growing: " + after.join(","))
+  t.diagnostic("linear memory after each request (bytes): " + after.join(", "))
 })
 
 test("empty reads back off instead of spinning until the fuel window is exhausted", () => {
