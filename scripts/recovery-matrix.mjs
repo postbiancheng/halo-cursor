@@ -157,6 +157,25 @@ const TASKS = [
     },
   },
   {
+    // 1200 characters fit in one connection most of the time and 4500 never fit
+    // at any cap, so neither settles whether a cap of 1 or of 2 is the right
+    // default. This length sits in between: one connection usually cannot carry
+    // it, two usually can.
+    name: "midarticle",
+    prompt:
+      "写一篇不少于 2600 字的中文说明，主题是 TLS 握手与连接复用之间的取舍。第一行只写 BEGIN-BODY，最后一行只写 END-BODY。直接输出正文，不要先规划字数，不要标题，不要分点，连续成段。",
+    check: (text) => {
+      const start = text.indexOf("BEGIN-BODY")
+      const end = text.indexOf("END-BODY")
+      if (start < 0) return { ok: false, detail: "no BEGIN-BODY marker" }
+      if (end < 0) return { ok: false, detail: "no END-BODY marker (truncated body)" }
+      const body = text.slice(start + "BEGIN-BODY".length, end).trim()
+      const length = [...body].length
+      if (length < 2200) return { ok: false, detail: length + " chars between markers, wanted at least 2200" }
+      return { ok: true, detail: length + " chars between markers" }
+    },
+  },
+  {
     // The four short tasks above only ever needed one continuation, which cannot
     // separate a cap of 2 from a cap of 5. This one asks for a body long enough
     // that a single 30 s connection cannot carry it, so the rung's cap is what
