@@ -301,3 +301,16 @@ SMOKE PASS
 5. **原生长流问题定性完成**：三个 `clientVersion` 都在 30 秒左右被切断，说明寿命与插件声明版本无关；
    官方客户端对照因非交互认证不可用、宿主凭据加密而无法进行（C-12、C-13），已如实记录。
 
+### 打包与安装（0.2.3）
+
+- `./scripts/pack.sh` 产出 `dist/agent2api-wasm-halo-cursor-0.2.3.zip` 232 836 B（sha256 `b4573cd0640683a22a5918743b82e4f4ecfbc62207374af4a906343df56b2e0d`）；
+  `target/wasm32-unknown-unknown/release/agent2api_halo_cursor.wasm`、`dist/halo-cursor.wasm` 与 zip 内 wasm 三者同哈希 `00be8bfcbe3174cf3afd43645127397bbfce07233f3dd0c3a48d74fba1ea4eba`；zip 内 `pack.json` 的 `version` 为 `0.2.3`。
+- 安装到本机宿主返回 200，落盘 `~/.agent2api/plugins/agent2api-wasm-halo-cursor/0.2.3/`。
+
+### 发布记录（v0.2.3）
+
+- 提交 `a1b232e`，tag `v0.2.3` → `0f03a70`；CI：Check `47031295704` success、release `47031426287` success。
+- Release https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.3 ：非 draft、非 prerelease，创建于 `2026-12-03T03:56:02Z`。
+- 资产：`agent2api-wasm-halo-cursor-0.2.3.zip` 233 294 B（sha256 `888ce728a2b64c981fb6031b57b313c9e70f6faed8cf0c88ab40cbe391206f4e`，`shasum -a 256 -c` 通过、`unzip -tq` 无错、6 个条目）、`.zip.sha256` 103 B、`.zip.build-info` 144 B（`git_commit=a1b232e351e16363fd98549dbc59f7b33e11ee10`、`worktree=clean`、`wasm_sha256=667ffc045eddab1202f8182c60b8d91233c1933022f58df64aaf27fb894a52a3`）。
+- 跨平台构建差异（同 0.2.0/0.2.1 结论）：本机 aarch64-darwin 构建的 wasm 为 `00be8bfc…`、zip 为 `b4573cd0…`，CI 的 x86_64-linux 构建为 `667ffc04…`；校验以 `.build-info` 的 `git_commit` + `.zip.sha256` 为准，不跨平台比对 wasm 哈希。
+- 把**下载的 Release 包**装进本机宿主（HTTP 200）后冒烟：原生 40 秒目标在输出 23.9 秒后被上游切断（`transport_cut`，插件 attempts=1、continues=0、宿主 attempts=1，非插件超时）；续接段由 2 次续接修复到 `end_frame`（1 530 增量、5 956 字符、plugin attempts=3/continues=2、66.9 秒）。脚本以退出码 3 报告「原生单连接长流未验证」，其余检查全部通过——与 `docs/13` C-11 记录的第三方 30 秒连接寿命一致，不是该产物的缺陷。
