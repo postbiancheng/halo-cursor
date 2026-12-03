@@ -160,9 +160,13 @@ async function run(version) {
   return rows;
 }
 
-const versions = VERSIONS.length > 0 ? VERSIONS : [null];
 const original = await settingsRow();
 const originalVersion = original.effective.clientVersion;
+// The declared version the plugin ships is always part of the comparison: a probe
+// that only tests other versions cannot say whether the shipped one behaves the same.
+const versions = VERSIONS.length > 0
+  ? VERSIONS
+  : [originalVersion, '2026.11.22-e9042b2', '2026.03.18-f6873f7'];
 const originalContinues = original.effective.maxStreamContinues;
 console.log("host    : " + HOST);
 console.log("model   : " + MODEL);
