@@ -105,6 +105,18 @@ async function once(prompt, kind) {
     continues: 0,
     partial: false,
     retryAt: null,
+    // Requirement 3: a cut that was repaired and a cut that ended the request are
+    // different events. The plugin reports the true number of transport cuts in
+    // the diagnostics record, so the report does not have to infer it from the
+    // final end reason - which only ever shows the *last* attempt.
+    upstreamCuts: 0,
+    replays: 0,
+    usageMissing: 0,
+    extraInputTokens: 0,
+    extraOutputTokens: 0,
+    cooldownWaits: 0,
+    cooldownMs: 0,
+    startedAt: Date.now(),
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
@@ -146,6 +158,11 @@ async function once(prompt, kind) {
             result.continues = record.continues || 0
             result.partial = !!record.partial
             result.endReason = record.endReason || null
+            result.upstreamCuts = record.upstreamCuts || 0
+            result.replays = record.replays || 0
+            result.usageMissing = record.usageMissing || 0
+            result.extraInputTokens = record.extraInputTokens || 0
+            result.extraOutputTokens = record.extraOutputTokens || 0
             if (record.code) result.code = record.code
           } catch {}
           continue
@@ -184,14 +201,58 @@ async function once(prompt, kind) {
   return result
 }
 
+/**
+ * Runs one logical task, waiting out a host routing cooldown when the host asks.
+ *
+ * Requirement 3 asks for two separate accounts here. A cooldown wait is host
+ * throttling, not a provider failure and not recovery time, so it is added to
+ * `cooldownWaits`/`cooldownMs` and subtracted from the reported task latency.
+ * `ms` therefore stays the time the provider actually took, while
+ * `wallMs` records the true end-to-end time the caller experienced.
+ */
 async function withCooldown(promptFactory, kind) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  const startedAt = Date.now()
+  let cooldownWaits = 0
+  let cooldownMs = 0
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     const result = await once(promptFactory(), kind)
-    if (!result.retryAt) return result
+    result.cooldownWaits = cooldownWaits
+    result.cooldownMs = cooldownMs
+    if (!result.retryAt) {
+      result.wallMs = Date.now() - startedAt
+      result.ms = Math.max(0, result.wallMs - cooldownMs)
+      return result
+    }
     const wait = result.retryAt - Date.now() + 1500
-    if (wait > 0) await sleep(wait)
+    cooldownWaits += 1
+    if (wait > 0) {
+      cooldownMs += wait
+      await sleep(wait)
+    }
   }
-  return { kind, status: 429, done: false, finish: null, chars: 0, ttft: null, ms: 0, error: "routing cooldown", code: "routing_cooldown", endReason: null, attempts: 0, continues: 0, partial: false }
+  return {
+    kind,
+    status: 429,
+    done: false,
+    finish: null,
+    chars: 0,
+    ttft: null,
+    ms: 0,
+    wallMs: Date.now() - startedAt,
+    error: "routing cooldown",
+    code: "routing_cooldown",
+    endReason: null,
+    attempts: 0,
+    continues: 0,
+    partial: false,
+    upstreamCuts: 0,
+    replays: 0,
+    usageMissing: 0,
+    extraInputTokens: 0,
+    extraOutputTokens: 0,
+    cooldownWaits,
+    cooldownMs,
+  }
 }
 
 function healthy(result) {
@@ -267,10 +328,20 @@ function summarise(label, results) {
   const ok = results.filter(healthy).length
   const ttfts = results.map((r) => r.ttft).filter((v) => typeof v === "number")
   const durations = results.map((r) => r.ms).filter((v) => v > 0)
-  const cut = results.filter((r) => r.endReason === "transport_cut").length
+  // Requirement 3: count the cuts upstream actually performed, not the requests
+  // that ended on one. A request that was cut four times and repaired is a
+  // success *and* four cuts; the old metric reported zero for it.
+  const cut = results.reduce((sum, r) => sum + (r.upstreamCuts || 0), 0)
+  const cutRequests = results.filter((r) => (r.upstreamCuts || 0) > 0).length
   const continued = results.filter((r) => r.continues > 0)
   const continuedOk = continued.filter(healthy).length
   const attempts = results.reduce((sum, r) => sum + (r.attempts || 0), 0)
+  const replays = results.reduce((sum, r) => sum + (r.replays || 0), 0)
+  const usageMissing = results.reduce((sum, r) => sum + (r.usageMissing || 0), 0)
+  const extraInputTokens = results.reduce((sum, r) => sum + (r.extraInputTokens || 0), 0)
+  const extraOutputTokens = results.reduce((sum, r) => sum + (r.extraOutputTokens || 0), 0)
+  const cooldownWaits = results.reduce((sum, r) => sum + (r.cooldownWaits || 0), 0)
+  const cooldownMs = results.reduce((sum, r) => sum + (r.cooldownMs || 0), 0)
   const resource = results.filter((r) => r.code === "cursor_plugin_resource_limit").length
   const codes = {}
   for (const result of results) {
@@ -287,6 +358,13 @@ function summarise(label, results) {
     msP95: percentile(durations, 0.95),
     attempts,
     cut,
+    cutRequests,
+    replays,
+    usageMissing,
+    extraInputTokens,
+    extraOutputTokens,
+    cooldownWaits,
+    cooldownMs,
     continued: continued.length,
     continuedOk,
     resource,
@@ -309,6 +387,7 @@ function row(summary) {
     String(summary.msP95 ?? "-").padStart(7),
     String(summary.attempts).padStart(9),
     String(summary.cut).padStart(5),
+    String(summary.replays).padStart(7),
     String(summary.continued).padStart(6),
     repair.padStart(7),
     String(summary.resource).padStart(5),
@@ -320,6 +399,11 @@ async function main() {
   console.log("model       : " + MODEL)
   console.log("scale       : short=" + SHORT + " long=" + LONG + " concurrency=" + CONCURRENCY +
     " maxRequests=" + MAX_REQUESTS + " longSeconds=" + LONG_SECONDS)
+  // Requirement 3: the client budget is not a spending cap. One client request can
+  // open several upstream requests (replay, continuation, credential refresh,
+  // Max Mode), so the real upstream request count is reported separately instead
+  // of being implied by the client-side limit.
+  console.log("budget      : " + MAX_REQUESTS + " client request(s) max; upstream requests are not bounded by this")
   console.log("")
 
   const short = await shortPhase()
@@ -328,12 +412,17 @@ async function main() {
 
   const summaries = [summarise("short", short), summarise("burst", burst), summarise("long", long)]
   console.log("")
-  console.log("phase        n   tasks  ttft50 ttft95    ms50    ms95  attempts   cut contin  repair  res")
+  console.log("phase        n   tasks  ttft50 ttft95    ms50    ms95  attempts   cut replays contin  repair  res")
   for (const summary of summaries) console.log(row(summary))
 
   const all = [...short, ...burst, ...long]
   const total = all.length
   const ok = all.filter(healthy).length
+  // Requirement 3 asks for two different success numbers: the first-request
+  // success rate (did the first upstream attempt deliver the task) and the final
+  // task success rate (did the caller get a complete answer at all). Reporting
+  // only the second hides how much of the result was paid for by recovery.
+  const firstTry = all.filter((r) => healthy(r) && (r.attempts || 0) === 1).length
   const codes = {}
   for (const result of all) {
     const code = result.code || (healthy(result) ? "ok" : "unclassified")
@@ -342,13 +431,31 @@ async function main() {
   const ttfts = all.map((r) => r.ttft).filter((v) => typeof v === "number")
   console.log("")
   console.log("task success: " + ok + "/" + total + " (" + ((ok / total) * 100).toFixed(1) + "%)")
+  console.log("first try   : " + firstTry + "/" + total + " (" + ((firstTry / total) * 100).toFixed(1) + "%) succeeded on one upstream attempt")
   console.log("ttft        : p50=" + percentile(ttfts, 0.5) + "ms p95=" + percentile(ttfts, 0.95) + "ms")
   const continued = all.filter((r) => r.continues > 0)
   console.log(
     "continuation: triggered " + continued.length + "/" + total +
     ", repaired " + continued.filter(healthy).length + "/" + continued.length,
   )
-  console.log("upstream cut: " + all.filter((r) => r.endReason === "transport_cut").length + "/" + total)
+  // Requirement 3: report the two denominators separately. "Requests that ended
+  // on a cut" was the old number and it under-reported, because a repaired cut
+  // never appears in the final end reason.
+  const cutTotal = all.reduce((sum, r) => sum + (r.upstreamCuts || 0), 0)
+  const cutRequests = all.filter((r) => (r.upstreamCuts || 0) > 0).length
+  const replays = all.reduce((sum, r) => sum + (r.replays || 0), 0)
+  console.log("upstream cuts: " + cutTotal + " across " + cutRequests + "/" + total + " requests")
+  console.log("replays      : " + replays + " (attempts that reached the caller with nothing)")
+  const usageMissing = all.reduce((sum, r) => sum + (r.usageMissing || 0), 0)
+  const extraIn = all.reduce((sum, r) => sum + (r.extraInputTokens || 0), 0)
+  const extraOut = all.reduce((sum, r) => sum + (r.extraOutputTokens || 0), 0)
+  console.log("extra tokens : input=" + extraIn + " output=" + extraOut + " (spent on recovery, not on the answer)")
+  if (usageMissing) console.log("usage missing: " + usageMissing + " attempt(s) without upstream token counts")
+  const cooldownWaits = all.reduce((sum, r) => sum + (r.cooldownWaits || 0), 0)
+  const cooldownMs = all.reduce((sum, r) => sum + (r.cooldownMs || 0), 0)
+  if (cooldownWaits) {
+    console.log("cooldown     : " + cooldownWaits + " host wait(s), " + cooldownMs + "ms excluded from provider latency")
+  }
   console.log("resource     : " + all.filter((r) => r.code === "cursor_plugin_resource_limit").length + " limit hits")
   console.log("errors       : " + JSON.stringify(codes))
   console.log("")

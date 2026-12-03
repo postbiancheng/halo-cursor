@@ -814,6 +814,16 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         // charged here and never handed to the host as a download timeout, so a
         // healthy long stream is untouched while a runaway generation stops.
         recovery.note_now(&timeouts, sdk::now());
+        // Requirement 3 (0.2.3): each attempt is accounted for separately. The
+        // label is cleared first so a decision taken by an earlier attempt cannot
+        // be attributed to this one.
+        let attempt_started_at = sdk::now();
+        let text_before = out.conversation.text.len();
+        // Usage is folded into the generation total inside the attempt, so the
+        // attempt's own share is the difference. Without this the final attempt of
+        // a successful request would report no tokens at all.
+        let usage_before = out.usage.clone();
+        diag.end_reason.clear();
         let request_id = client::uuid_v4()?;
         headers["x-request-id"] = json!(&request_id);
         let first = context.build_run(&last, &model, &conv, max_mode, &params)?;
@@ -841,6 +851,57 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         diag.head_ms = out.head_ms;
         diag.first_text_ms = out.first_text_ms;
         diag.last_text_ms = out.last_text_ms;
+        // The attempt is over, so its own line can be written now. Recording it
+        // per attempt (rather than only at the end) is what lets a report tell a
+        // one-attempt success from a five-attempt one that also ended cleanly.
+        let attempt_usage = match &result {
+            Ok(AttemptEnd::Continue(usage, _))
+            | Ok(AttemptEnd::Restart(usage, _))
+            | Ok(AttemptEnd::Ended(_, usage, _)) => usage.clone(),
+            _ => {
+                let delta = UsageState {
+                    input: out.usage.input.saturating_sub(usage_before.input),
+                    output: out.usage.output.saturating_sub(usage_before.output),
+                    cache_read: out.usage.cache_read.saturating_sub(usage_before.cache_read),
+                    cache_write: out
+                        .usage
+                        .cache_write
+                        .saturating_sub(usage_before.cache_write),
+                    reasoning: out.usage.reasoning.saturating_sub(usage_before.reasoning),
+                };
+                (delta != UsageState::default()).then_some(delta)
+            }
+        };
+        let cut = matches!(
+            diag.end_reason.as_str(),
+            "transport_cut" | "eof_partial_frame" | "eof_complete_frames" | "host_idle_timeout"
+        );
+        diag.attempt_details.push(diagnostics::AttemptDetail {
+            index: recovery.attempts,
+            end_reason: if diag.end_reason.is_empty() {
+                "error".to_string()
+            } else {
+                diag.end_reason.clone()
+            },
+            produced_output: out.conversation.text.len() > text_before,
+            ms: sdk::now().saturating_sub(attempt_started_at),
+            input_tokens: attempt_usage
+                .as_ref()
+                .map(|usage| usage.prompt())
+                .unwrap_or(0),
+            output_tokens: attempt_usage
+                .as_ref()
+                .map(|usage| usage.output)
+                .unwrap_or(0),
+            cut,
+            usage_reported: attempt_usage.is_some(),
+        });
+        if cut {
+            diag.upstream_cuts = diag.upstream_cuts.saturating_add(1);
+        }
+        if attempt_usage.is_none() {
+            diag.usage_missing = diag.usage_missing.saturating_add(1);
+        }
         match result {
             // Requirement 8: Max Mode is never switched on behind the user's
             // back without leaving a trace. The retry is still automatic because
@@ -898,6 +959,9 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             // the continuation budget is untouched. Only `attempts` grows, which is
             // what bounds a peer that keeps closing the connection early.
             Ok(AttemptEnd::Restart(usage, diagnostic)) => {
+                // Requirement 3: a replay is counted apart from a continuation.
+                // The caller saw nothing, so this is not a resumed generation.
+                diag.replays = diag.replays.saturating_add(1);
                 out.record_usage(usage);
                 if diagnostic.is_some() {
                     recovery.last_cut = diagnostic;

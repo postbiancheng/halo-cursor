@@ -73,6 +73,79 @@ pub struct Record {
     /// request from one that broke mid-reply, so it is recorded rather than
     /// inferred from the attempt count.
     pub head_sent: bool,
+    /// One entry per upstream attempt, in order.
+    pub attempt_details: Vec<AttemptDetail>,
+    /// Attempts that ended on a transport cut. This is the honest denominator
+    /// for "how often did upstream drop us": the 0.2.2 stability report counted
+    /// final failures, which mixed a cut that was repaired with a cut that ended
+    /// the request.
+    pub upstream_cuts: u32,
+    /// Attempts that replayed the original request because nothing had reached
+    /// the caller yet. Distinct from continuations: no transcript is folded back.
+    pub replays: u32,
+    /// Attempts that ended without upstream reporting token counts. Kept apart
+    /// from a zero cost, because "not reported" and "cost nothing" are different
+    /// facts and a cost report that conflates them understates the bill.
+    pub usage_missing: u32,
+}
+
+/// What one upstream attempt did.
+///
+/// Requirement §3 of the 0.2.3 plan asks for attempt-level accounting, because a
+/// request-level record cannot tell "one attempt that succeeded" from "five
+/// attempts of which four were cut": both end with a complete reply. Each entry
+/// carries its own end reason, byte-level cut flag and token cost, so the
+/// difference between a cheap success and an expensive one is visible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttemptDetail {
+    /// 1-based attempt number within this generation.
+    pub index: u32,
+    /// The typed end that closed this attempt, or "finished".
+    pub end_reason: String,
+    /// Whether this attempt contributed output the caller saw. An attempt that
+    /// was cut before its first delta produced nothing, which is exactly the
+    /// case a replay repairs, so the flag is what makes replays auditable.
+    pub produced_output: bool,
+    /// Wall time of this attempt.
+    pub ms: i64,
+    /// Input tokens this attempt was billed for, when upstream reported them.
+    pub input_tokens: u64,
+    /// Output tokens this attempt produced, when upstream reported them.
+    pub output_tokens: u64,
+    /// Whether this attempt ended on a transport cut rather than a decision.
+    pub cut: bool,
+    /// Whether upstream reported token counts for this attempt. A missing count
+    /// is recorded instead of being folded in as zero, so a total can be read as
+    /// "these attempts were billed, those were not reported".
+    pub usage_reported: bool,
+}
+
+impl AttemptDetail {
+    pub fn as_json(&self) -> Value {
+        json!({
+            "index": self.index,
+            "endReason": self.end_reason,
+            "producedOutput": self.produced_output,
+            "ms": self.ms,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "cut": self.cut,
+            "usageReported": self.usage_reported,
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            index: value["index"].as_u64().unwrap_or(0) as u32,
+            end_reason: value["endReason"].as_str().unwrap_or("").to_string(),
+            produced_output: value["producedOutput"].as_bool().unwrap_or(false),
+            ms: value["ms"].as_i64().unwrap_or(0),
+            input_tokens: value["inputTokens"].as_u64().unwrap_or(0),
+            output_tokens: value["outputTokens"].as_u64().unwrap_or(0),
+            cut: value["cut"].as_bool().unwrap_or(false),
+            usage_reported: value["usageReported"].as_bool().unwrap_or(false),
+        })
+    }
 }
 
 /// Prefix of the SSE comment that carries one record to the caller. A comment
@@ -95,6 +168,26 @@ impl Record {
     /// Whether the caller was left with an incomplete reply.
     pub fn partial(&self) -> bool {
         self.outcome == OUTCOME_PARTIAL
+    }
+
+    /// Tokens billed by attempts after the first one, i.e. the cost the caller
+    /// paid for recovery rather than for the answer.
+    ///
+    /// Requirement 3 asks for "extra input and output tokens" explicitly: a
+    /// request that needed four continuations looks identical to a cheap one in a
+    /// plain token total, and that is exactly the number a budget decision needs.
+    pub fn extra_tokens(&self) -> (u64, u64) {
+        let mut input = 0u64;
+        let mut output = 0u64;
+        for detail in self
+            .attempt_details
+            .iter()
+            .filter(|detail| detail.index > 1)
+        {
+            input = input.saturating_add(detail.input_tokens);
+            output = output.saturating_add(detail.output_tokens);
+        }
+        (input, output)
     }
 
     /// How long visible output kept arriving after the first delta.
@@ -128,6 +221,16 @@ impl Record {
             "code": self.code,
             "endReason": self.end_reason,
             "headSent": self.head_sent,
+            "upstreamCuts": self.upstream_cuts,
+            "replays": self.replays,
+            "usageMissing": self.usage_missing,
+            "extraInputTokens": self.extra_tokens().0,
+            "extraOutputTokens": self.extra_tokens().1,
+            "attemptDetails": self
+                .attempt_details
+                .iter()
+                .map(AttemptDetail::as_json)
+                .collect::<Vec<_>>(),
             "partial": self.partial(),
         })
     }
@@ -154,6 +257,13 @@ impl Record {
             code: value["code"].as_str().unwrap_or("").to_string(),
             end_reason: value["endReason"].as_str().unwrap_or("").to_string(),
             head_sent: value["headSent"].as_bool().unwrap_or(false),
+            attempt_details: value["attemptDetails"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(AttemptDetail::from_json).collect())
+                .unwrap_or_default(),
+            upstream_cuts: value["upstreamCuts"].as_u64().unwrap_or(0) as u32,
+            replays: value["replays"].as_u64().unwrap_or(0) as u32,
+            usage_missing: value["usageMissing"].as_u64().unwrap_or(0) as u32,
         })
     }
 }
@@ -259,8 +369,67 @@ mod tests {
             code: CODE_OK.into(),
             end_reason: "end_frame".into(),
             head_sent: true,
+            attempt_details: vec![
+                AttemptDetail {
+                    index: 1,
+                    end_reason: "transport_cut".into(),
+                    produced_output: false,
+                    ms: 900,
+                    input_tokens: 1200,
+                    output_tokens: 0,
+                    cut: true,
+                    usage_reported: false,
+                },
+                AttemptDetail {
+                    index: 2,
+                    end_reason: "end_frame".into(),
+                    produced_output: true,
+                    ms: 3300,
+                    input_tokens: 1400,
+                    output_tokens: 220,
+                    cut: false,
+                    usage_reported: true,
+                },
+            ],
+            upstream_cuts: 1,
+            replays: 1,
+            usage_missing: 1,
         };
         assert_eq!(Record::from_json(&record.as_json()), Some(record));
+    }
+
+    #[test]
+    fn recovery_cost_is_reported_apart_from_the_answer_cost() {
+        // Requirement 3: the extra tokens are the ones billed by attempts after
+        // the first. A plain total cannot distinguish "one cheap attempt" from
+        // "five attempts where four were cut".
+        let record = Record {
+            attempt_details: vec![
+                AttemptDetail {
+                    index: 1,
+                    input_tokens: 1000,
+                    output_tokens: 10,
+                    ..AttemptDetail::default()
+                },
+                AttemptDetail {
+                    index: 2,
+                    input_tokens: 1100,
+                    output_tokens: 300,
+                    ..AttemptDetail::default()
+                },
+                AttemptDetail {
+                    index: 3,
+                    input_tokens: 1200,
+                    output_tokens: 400,
+                    ..AttemptDetail::default()
+                },
+            ],
+            ..Record::default()
+        };
+        assert_eq!(record.extra_tokens(), (2300, 700));
+        let value = record.as_json();
+        assert_eq!(value["extraInputTokens"], 2300);
+        assert_eq!(value["extraOutputTokens"], 700);
     }
 
     #[test]

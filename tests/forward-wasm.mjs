@@ -1250,3 +1250,85 @@ test("a Chinese repeat split across deltas is dropped on character boundaries", 
   })
   assert.equal(replyText(run), "这是已经输出过的中文内容后面继续写")
 })
+
+test("every attempt is accounted for on its own line", () => {
+  // Requirement 3 (0.2.3): a request-level record cannot tell a one-attempt
+  // success from a two-attempt one that also ended cleanly. Each attempt gets its
+  // own entry, and a cut that was repaired still counts as a cut.
+  //
+  // A turn-ended event without an end frame is a different end
+  // (turn_ended_no_frame) and is deliberately not a cut, so the first attempt
+  // here is cut by the transport, which is the shape a real 30-second upstream
+  // close produces.
+  const run = hostRun({
+    attempts: [
+      {
+        chunks: [content("first"), update(14, concat(field(1, 100), field(2, 10)))],
+        readError: {message: "peer closed connection without sending TLS close_notify", status: 502},
+      },
+      {chunks: [content("second"), update(14, concat(field(1, 120), field(2, 30))), end()]},
+    ],
+  })
+  assert.equal(run.done, true)
+  const record = run.diagnostics
+  assert.equal(record.attempts, 2)
+  assert.equal(record.continues, 1)
+  assert.equal(record.attemptDetails.length, 2)
+  const [first, second] = record.attemptDetails
+  assert.equal(first.index, 1)
+  assert.equal(first.producedOutput, true)
+  assert.equal(first.cut, true, "an attempt that ended on a cut must say so")
+  assert.equal(first.usageReported, true)
+  assert.equal(second.index, 2)
+  assert.equal(second.endReason, "end_frame")
+  assert.equal(second.cut, false)
+  // The true cut count is one even though the request succeeded: the old report
+  // counted only requests whose *last* end reason was a cut and so reported zero.
+  assert.equal(record.upstreamCuts, 1)
+  assert.equal(record.replays, 0)
+})
+
+test("a replay is counted apart from a continuation", () => {
+  // Requirement 3: nothing reached the caller, so the second attempt re-runs the
+  // same request instead of continuing text. That is a replay, not a
+  // continuation, and the two must not share a counter.
+  const run = hostRun({
+    attempts: [
+      {chunks: [], readError: {message: "peer closed connection without sending TLS close_notify", status: 502}},
+      {chunks: [content("ok"), update(14, concat(field(1, 40), field(2, 2))), end()]},
+    ],
+  })
+  assert.equal(run.done, true)
+  const record = run.diagnostics
+  assert.equal(record.attempts, 2)
+  assert.equal(record.replays, 1)
+  assert.equal(record.continues, 0)
+  assert.equal(record.upstreamCuts, 1)
+  assert.equal(record.attemptDetails[0].producedOutput, false)
+  // The cut attempt was billed for nothing it could report, so its cost is
+  // recorded as missing rather than as zero. The replay reported its own usage.
+  assert.equal(record.attemptDetails[0].usageReported, false)
+  assert.equal(record.attemptDetails[1].usageReported, true)
+  assert.equal(record.usageMissing, 1)
+})
+
+test("recovery cost is reported separately from the answer cost", () => {
+  // Requirement 3: the tokens spent reopening the upstream are not part of the
+  // answer, so a budget decision can see what recovery actually costs.
+  const run = hostRun({
+    attempts: [
+      {
+        chunks: [content("first"), update(14, concat(field(1, 1000), field(2, 10)))],
+        readError: {message: "peer closed connection without sending TLS close_notify", status: 502},
+      },
+      {chunks: [content("second"), update(14, concat(field(1, 1200), field(2, 300))), end()]},
+    ],
+  })
+  assert.equal(run.done, true)
+  const record = run.diagnostics
+  assert.equal(record.extraInputTokens, 1200)
+  assert.equal(record.extraOutputTokens, 300)
+  assert.equal(record.usageMissing, 0)
+  assert.equal(typeof record.upstreamCuts, "number")
+  assert.equal(typeof record.replays, "number")
+})
