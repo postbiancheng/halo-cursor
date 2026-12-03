@@ -119,9 +119,10 @@ pub struct AttemptDetail {
     pub index: u32,
     /// The typed end that closed this attempt, or "finished".
     pub end_reason: String,
-    /// Whether this attempt contributed output the caller saw. An attempt that
-    /// was cut before its first delta produced nothing, which is exactly the
-    /// case a replay repairs, so the flag is what makes replays auditable.
+    /// Whether this attempt contributed output the caller saw, text or
+    /// reasoning. An attempt that was cut before its first delta produced
+    /// nothing, which is exactly the case a replay repairs, so the flag is what
+    /// makes replays auditable.
     pub produced_output: bool,
     /// Wall time of this attempt.
     pub ms: i64,

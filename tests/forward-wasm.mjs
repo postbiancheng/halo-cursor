@@ -160,16 +160,28 @@ function hostRun(scenario) {
             break
           }
           if (initial && config.kvLookup) {
-            const tag = config.kvLookup === "history" ? 0x0a : 0x42
             let state = message
             for (let i = 0; i < 2; i++) {
               const [start, length] = requestLength(state)
               state = state.subarray(start, start + length)
             }
-            const offset = state.indexOf(Buffer.from([tag, 0x20]))
-            assert.notEqual(offset, -1)
-            const hash = state.subarray(offset + 2, offset + 34)
-            config.chunks.unshift(frame(field(4, concat(field(1, 1), field(2, field(1, hash))))))
+            if (config.kvLookup === "all") {
+              // Ask for every blob the request's state names, so a test can see
+              // what the plugin folded back into the transcript. The blob bytes
+              // never travel in the request body itself: the upstream has to ask.
+              for (let at = 0; at + 34 <= state.length; at++) {
+                if (state[at] !== 0x0a || state[at + 1] !== 0x20) continue
+                const hash = state.subarray(at + 2, at + 34)
+                config.chunks.unshift(frame(field(4, concat(field(1, 1), field(2, field(1, hash))))))
+                at += 33
+              }
+            } else {
+              const tag = config.kvLookup === "history" ? 0x0a : 0x42
+              const offset = state.indexOf(Buffer.from([tag, 0x20]))
+              assert.notEqual(offset, -1)
+              const hash = state.subarray(offset + 2, offset + 34)
+              config.chunks.unshift(frame(field(4, concat(field(1, 1), field(2, field(1, hash))))))
+            }
           }
           if (initial) {
             const chunks = config.appendError ? [JSON.stringify(config.appendError)] : config.appendChunks
@@ -1397,6 +1409,61 @@ test("include_usage false drops the usage block, true keeps it", () => {
   })
   assert.equal(on.done, true)
   assert.equal(typeof on.frames.at(-1).usage.total_tokens, "number")
+})
+
+test("a cut during reasoning is resumed as thought instead of replayed cold", () => {
+  // Requirement 4: a model that needs more than the 30 s upstream connection
+  // lifetime to think used to be replayed from scratch, throw the thought away
+  // and fail with no text at all. The thought is folded back and the turn
+  // continues from it, which is a continuation, not a replay.
+  const run = hostRun({
+    attempts: [
+      {
+        chunks: [update(4, field(1, "先想清楚再写"))],
+        readError: {message: "peer closed connection without sending TLS close_notify", status: 502},
+      },
+      {chunks: [content("正文"), end()], kvLookup: "all"},
+    ],
+  })
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 2)
+  const record = run.diagnostics
+  assert.equal(record.continues, 1, "a thought is resumed, not replayed")
+  assert.equal(record.replays, 0)
+  assert.equal(record.upstreamCuts, 1)
+  assert.equal(record.attemptDetails[0].producedOutput, true)
+  assert.equal(record.partial, false)
+  // The caller keeps the reasoning it already received and gets the text after it.
+  assert.equal(run.frames.filter((f) => f.choices[0].delta.reasoning_content).length, 1)
+  assert.equal(run.frames.map((f) => f.choices[0].delta.content).filter(Boolean).join(""), "正文")
+  // The reopened request names the thought's blob, and the upstream reads it back
+  // through the KV channel, so the model continues its reasoning instead of
+  // starting over.
+  const served = run.appended.filter(({attempt}) => attempt === 1)
+  assert.ok(
+    served.some(({message}) => message.includes(Buffer.from("先想清楚再写"))),
+    "the thought must reach the reopened request",
+  )
+})
+
+test("an exhausted continuation budget stops a thinking turn instead of looping", () => {
+  // Requirement 4: the continuation cap, not the attempt cap, bounds a thought
+  // that never produces text. Once it is reached the turn fails honestly.
+  const run = hostRun({
+    settings: {maxStreamContinues: 0},
+    attempts: [
+      {
+        chunks: [update(4, field(1, "想了很久"))],
+        readError: {message: "peer closed connection without sending TLS close_notify", status: 502},
+      },
+      {chunks: [content("never reached"), end()]},
+    ],
+  })
+  assert.equal(run.done, false)
+  assert.equal(run.attempts, 1, "no budget means no second upstream request")
+  assert.equal(run.output.error.code, "cursor_partial_stream")
+  assert.match(run.output.error.message, /已续写 0 次/)
+  assert.equal(run.diagnostics.continues, 0)
 })
 
 test("tool_choice none still disables the tool catalogue", () => {

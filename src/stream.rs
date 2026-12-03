@@ -816,7 +816,7 @@ pub fn decide_end(
             // duplicate. Measured upstream: a cursor/auto connection is closed by
             // the peer after ~30 s (docs/10), so a slow first token used to end a
             // whole request with a 502 even though nothing had been streamed.
-            if silent_restart(conv, attempt, batch) && recovery.attempts < timeouts.max_attempts {
+            if silent_restart(conv, attempt, batch) && can_restart(recovery, timeouts) {
                 EndDecision::Restart
             } else if let Some(failure) = tool_turn_failure(conv, batch) {
                 failure
@@ -831,7 +831,7 @@ pub fn decide_end(
         StreamEnd::EofPartialFrame => {
             // A half frame is a protocol violation, not a clean cut: recover only
             // when nothing was produced, so we do not append a truncated payload.
-            if silent_restart(conv, attempt, batch) && recovery.attempts < timeouts.max_attempts {
+            if silent_restart(conv, attempt, batch) && can_restart(recovery, timeouts) {
                 EndDecision::Restart
             } else if let Some(failure) = tool_turn_failure(conv, batch) {
                 failure
@@ -868,15 +868,16 @@ pub fn decide_end(
 /// leaves `observed`/`started` set but never handed the caller a call, so a
 /// replay cannot duplicate a tool interaction.
 ///
-/// Reasoning alone does not block a restart. A long reasoning phase is exactly
-/// what a coding agent produces before its first tool call, and the upstream peer
-/// closes the connection after ~30 s: treating "thought but not yet answered" as
-/// unrecoverable failed every slow tool turn with cursor_tool_calls_unavailable
-/// (real single-tool turn, 2026-12-02). The cost is that the caller may see the
-/// second attempt reason again, which is why this stays a *restart*: no text is
-/// replayed, `continues` stays 0, and the attempt budget bounds the repeats.
+/// Reasoning alone does not block *recovery*, but it does block a *restart*.
+/// Measured 2026-12-03 (docs/15): a task needing more than ~30 s of pure thought
+/// was cut before its first visible byte, replayed from scratch, cut again, and
+/// ended with zero text and three times the bill — every single time. A replay
+/// throws the thought away, so a slow model can never finish. A turn that already
+/// reasoned is therefore continued with its own thought folded back (see
+/// `can_recover`), which resumes the thinking instead of restarting it.
 fn silent_restart(conv: &ConversationState, attempt: &AttemptState, batch: &ToolCallState) -> bool {
     !attempt.wrote
+        && !attempt.reasoned
         && conv.text.is_empty()
         && !conv.tools_started
         && batch.emitted.is_empty()
@@ -895,9 +896,18 @@ fn tool_turn_failure(conv: &ConversationState, batch: &ToolCallState) -> Option<
     }
 }
 /// Shared recovery gate. A continuation is refused once a tool call reached the
-/// caller (the transcript can no longer be replayed safely), when nothing was
-/// produced (requirement 4: do not continue a pure reasoning cut by default),
-/// and once the generation budget is spent.
+/// caller (the transcript can no longer be replayed safely), when the turn
+/// produced nothing at all (there is nothing to resume), and once the generation
+/// budget is spent.
+///
+/// A turn that reasoned but never wrote text *is* recoverable. Its thought is
+/// folded back into the transcript and the continuation prompt asks the model to
+/// carry on, so a slow model resumes its reasoning instead of paying for it
+/// again. Requirement 4 of the 0.2.0 plan forbade continuing a reasoning-only cut
+/// by default; measurement showed that rule made every task needing more than one
+/// upstream connection lifetime impossible, so it is replaced by a *bounded*
+/// continuation: `max_continues`, the generation budget and the request-body
+/// bound all still apply, and a tool interaction still ends recovery outright.
 fn can_recover(
     conv: &ConversationState,
     attempt: &AttemptState,
@@ -910,14 +920,21 @@ fn can_recover(
     if conv.tools_started || batch.touched() {
         return false;
     }
-    if !attempt.wrote {
+    if !attempt.produced_output() {
         return false;
     }
-    if !conv.pending().is_empty() {
-        // Text is pending in this generation, so a continuation has something
-        // to resume and the transcript bound still applies.
-    }
     recovery.can_continue(timeouts)
+}
+
+/// Whether a cold replay is still affordable.
+///
+/// A replay is not a continuation: nothing was streamed, so it costs an attempt
+/// rather than a continuation. It is still an upstream request against the same
+/// caller request, so it is bounded by both the attempt budget and the generation
+/// budget — without the second check a peer that closes instantly would let the
+/// attempt cap issue requests after the budget was already spent.
+fn can_restart(recovery: &RecoveryState, timeouts: &Timeouts) -> bool {
+    recovery.attempts < timeouts.max_attempts && !recovery.budget_exhausted
 }
 impl Timeouts {
     /// Production defaults, matching the 0.1.13 constants but with the
@@ -1081,11 +1098,17 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_only_cut_is_never_continued_and_is_bounded_when_restarted() {
-        // Requirement 4: a thought without an answer is not resumed with the
-        // continuation prompt. It may be replayed instead (see `silent_restart`),
-        // and that replay is bounded by the attempt budget.
-        let conv = ConversationState::default();
+    fn a_reasoning_only_cut_is_continued_and_stops_at_the_continuation_cap() {
+        // 0.2.3 replaces the earlier "never continue a thought" rule, which was
+        // measured to make a slow task impossible: the peer closes the connection
+        // after ~30 s, a replay throws the thought away, and the model paid for
+        // the same reasoning three times while the caller got zero bytes
+        // (docs/15, 1200-character case, 3/3 identical failures). A thought is
+        // now continued with itself folded back, bounded by the continuation cap.
+        let conv = ConversationState {
+            reasoning: "先想清楚再写".into(),
+            ..Default::default()
+        };
         let mut attempt = AttemptState::new(0);
         attempt.reasoned = true;
         let batch = ToolCallState::default();
@@ -1101,9 +1124,10 @@ mod tests {
                 &recovery,
                 &timeouts
             ),
-            EndDecision::Restart
+            EndDecision::Continue
         );
-        recovery.attempts = timeouts.max_attempts;
+        // The continuation cap, not the attempt cap, is what bounds a thought.
+        recovery.continues = timeouts.max_continues;
         assert_eq!(
             decide_end(
                 StreamEnd::TransportCut,
@@ -1293,11 +1317,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reasoning_only_cut_may_restart_but_never_continue() {
-        // The caller saw thinking but no answer and no tool call. A continuation
-        // would replay the transcript against a half-thought turn (requirement 4
-        // forbids it), while a restart asks for the same turn again and cannot
-        // duplicate an answer that never existed.
+    fn a_thought_is_resumed_rather_than_replayed() {
+        // The caller saw thinking but no answer and no tool call. Replaying the
+        // request discards that thinking and buys it a second time, which is the
+        // defect 0.2.3 fixes; a continuation keeps it. What must never happen is a
+        // *restart* here, because a restart is precisely "throw the thought away".
         let conv = ConversationState {
             reasoning: "想一想".into(),
             ..Default::default()
@@ -1316,7 +1340,60 @@ mod tests {
                 &recovery,
                 &timeouts()
             ),
-            EndDecision::Restart
+            EndDecision::Continue
+        );
+    }
+
+    #[test]
+    fn a_tool_turn_that_only_thought_is_still_never_continued() {
+        // The rule that a thought is resumable must not reopen the tool hole: once
+        // a tool call reached the caller the transcript cannot be replayed safely,
+        // and a refused batch is a failure, not a resumable cut.
+        let conv = ConversationState {
+            reasoning: "想一想".into(),
+            tools_started: true,
+            ..Default::default()
+        };
+        let mut attempt = AttemptState::new(0);
+        attempt.reasoned = true;
+        let batch = ToolCallState::default();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::PARTIAL_STREAM)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_budget_never_opens_another_request() {
+        // Requirement 4.3: the budget must gate *opening* a request, not merely
+        // relabel one. A cut before any output with the budget spent is a failure
+        // even though the attempt cap still has room.
+        let conv = ConversationState::default();
+        let attempt = AttemptState::new(0);
+        let batch = ToolCallState::default();
+        let timeouts = timeouts();
+        let mut recovery = RecoveryState::new(1024);
+        recovery.attempts = 1;
+        recovery.budget_exhausted = true;
+        assert_eq!(
+            decide_end(
+                StreamEnd::TransportCut,
+                &conv,
+                &attempt,
+                &batch,
+                &recovery,
+                &timeouts
+            ),
+            EndDecision::Fail(codes::STREAM_EOF)
         );
     }
     #[test]

@@ -856,11 +856,22 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         // charged here and never handed to the host as a download timeout, so a
         // healthy long stream is untouched while a runaway generation stops.
         recovery.note_now(&timeouts, sdk::now());
+        // Requirement 4.3 (0.2.3): an exhausted budget must stop *opening* new
+        // upstream requests, not merely refuse to label them continuations. The
+        // first attempt is never blocked: the caller's own request is not
+        // recovery. Every later one is, and it would be billed for nothing.
+        if recovery.attempts > 1 && recovery.budget_exhausted {
+            return Err(with_note(
+                partial_stream_error(&recovery, &timeouts),
+                max_mode_note.as_deref(),
+            ));
+        }
         // Requirement 3 (0.2.3): each attempt is accounted for separately. The
         // label is cleared first so a decision taken by an earlier attempt cannot
         // be attributed to this one.
         let attempt_started_at = sdk::now();
         let text_before = out.conversation.text.len();
+        let reasoning_before = out.conversation.reasoning.len();
         // Usage is folded into the generation total inside the attempt, so the
         // attempt's own share is the difference. Without this the final attempt of
         // a successful request would report no tokens at all.
@@ -925,7 +936,11 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             } else {
                 diag.end_reason.clone()
             },
-            produced_output: out.conversation.text.len() > text_before,
+            // Reasoning counts as delivered output: the caller receives it as
+            // reasoning_content, so an attempt that only thought did reach the
+            // caller even though it wrote no text.
+            produced_output: out.conversation.text.len() > text_before
+                || out.conversation.reasoning.len() > reasoning_before,
             ms: sdk::now().saturating_sub(attempt_started_at),
             input_tokens: attempt_usage
                 .as_ref()
