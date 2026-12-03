@@ -11,6 +11,7 @@ mod proto_fields;
 mod protocol;
 mod recovery;
 mod request;
+mod resume;
 mod stream;
 mod tools;
 mod usage;

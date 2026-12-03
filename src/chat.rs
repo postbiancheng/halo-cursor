@@ -14,8 +14,9 @@ use super::{
         partial_stream_error, with_note, AttemptEnd,
     },
     request::{conversation_blobs, conversation_id, model_params, RunContext},
+    resume,
     stream::{
-        self, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd, Timeouts,
+        AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd, Timeouts,
         ToolCallState, UsageState,
     },
     tools::{handle_exec, handle_kv, tools_of, ExecOutcome, ToolDef},
@@ -103,7 +104,7 @@ struct StreamOut<'a> {
     max_output_bytes: usize,
     /// Bounded duplicate filter for a resumed generation (requirement 6.5).
     /// Inactive for every normal request, so it costs nothing there.
-    resume: stream::ResumeFilter,
+    resume: resume::ResumeFilter,
     /// A one-off note attached to the first frame (for example "this model is
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
@@ -361,7 +362,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         conversation: ConversationState::default(),
         usage: UsageState::default(),
         max_output_bytes: timeouts.max_output_bytes,
-        resume: stream::ResumeFilter::inactive(),
+        resume: resume::ResumeFilter::inactive(),
         notice: match (model_note, parameter_note) {
             (Some(model), Some(params)) => Some(format!("{model}；{params}")),
             (Some(one), None) | (None, Some(one)) => Some(one),
@@ -602,8 +603,8 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 // Requirement 6.5: the resumed generation can restart inside the
                 // sentence it was handed, so hold the tail of what was already
                 // emitted and drop the repeat before it reaches the caller.
-                out.resume = stream::ResumeFilter::after_continuation(
-                    out.conversation.tail(stream::RESUME_OVERLAP_LIMIT),
+                out.resume = resume::ResumeFilter::after_continuation(
+                    out.conversation.tail(resume::RESUME_OVERLAP_LIMIT),
                 );
                 // Recorded so a script can tell a deduplicated resume from one that
                 // had nothing to deduplicate.
