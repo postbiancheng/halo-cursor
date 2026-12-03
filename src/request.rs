@@ -9,7 +9,10 @@ use super::{
     client, codes, config,
     proto::{self, Pb},
     proto_fields as f,
-    tools::{catalog, env_bytes, tool_def_bytes, tool_result, ToolDef, CALL, NO_RESULT, NS},
+    tools::{
+        catalog, env_bytes, tool_def_bytes, tool_result, upstream_call_id, ToolDef, CALL,
+        NO_RESULT, NS,
+    },
 };
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 use sha2::{Digest, Sha256};
@@ -139,7 +142,7 @@ pub(crate) fn conversation_blobs(
                     let id = call["id"].as_str().unwrap_or("").to_string();
                     content.push(json!({
                         "type": "tool-call",
-                        "toolCallId": id,
+                        "toolCallId": upstream_call_id(&id),
                         "toolName": CALL,
                         "args": { "namespace": NS, "toolName": name, "arguments": args }
                     }));

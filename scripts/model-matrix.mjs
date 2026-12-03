@@ -531,7 +531,7 @@ async function runTask(model, taskDef, options = {}) {
   if (state.status !== 200 || state.error) {
     const denial = classifyDenial(state)
     if (denial) return { bucket: denial, state, detail: String(state.code || state.error).slice(0, 90) }
-    if (!verdict.ok) return { bucket: "FAIL", state, detail: verdict.detail + " | " + String(state.error || "").slice(0, 90) }
+    if (!verdict.ok) return { bucket: "FAIL", state, detail: verdict.detail + " | " + String(state.error || "").slice(0, 400) }
   }
   if (state.diag && state.diag.partial) {
     return { bucket: "FAIL", state, detail: "partial reply (" + (state.diag.code || state.diag.endReason) + ")" }

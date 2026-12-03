@@ -71,11 +71,61 @@ pub(crate) fn catalog(tools: &[ToolDef]) -> String {
     s
 }
 
+/// Prefix that marks a call id which had to be escaped for the caller.
+const CALL_ID_ESCAPE: &str = "halo_id_";
+
+/// Turns an upstream call id into one that is safe to hand to a caller and can
+/// be turned back into the exact original bytes.
+///
+/// The GPT family issues ids that contain a newline (call_<hex> then fc_<hex>,
+/// observed 2026-12-03). That is legal JSON, but such an id then travels through
+/// client logs and SDKs that assume ids are control-character free. Escaping is
+/// therefore hex behind a marker prefix and upstream_call_id restores the bytes:
+/// the upstream matches a tool result against the id it issued, and the old lossy
+/// rewrite (newline to __, present since 0.1.0) made every GPT turn reject the
+/// result with invalid_argument: Unable to reach the model provider, so a second
+/// tool round could never complete. Ids from the other families are already safe
+/// and pass through untouched.
+pub(crate) fn expose_call_id(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    // An id that already carries the marker has to be escaped as well, otherwise
+    // the caller would echo it back and it would be decoded into different bytes.
+    let safe = !raw.starts_with(CALL_ID_ESCAPE)
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
+    if safe {
+        raw.to_string()
+    } else {
+        format!("{}{}", CALL_ID_ESCAPE, hex::encode(raw.as_bytes()))
+    }
+}
+
+/// Recovers the exact upstream id from what the caller echoed back.
+///
+/// Anything that was not escaped is returned unchanged, so a caller that
+/// invents an id is still reported to the upstream as-is rather than silently
+/// rewritten.
+pub(crate) fn upstream_call_id(exposed: &str) -> String {
+    let Some(rest) = exposed.strip_prefix(CALL_ID_ESCAPE) else {
+        return exposed.to_string();
+    };
+    match hex::decode(rest)
+        .ok()
+        .and_then(|raw| String::from_utf8(raw).ok())
+    {
+        Some(raw) => raw,
+        None => exposed.to_string(),
+    }
+}
+
 pub(crate) fn tool_result(id: &str, text: &str, is_error: bool) -> Value {
     let result = serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text));
     let mut row = json!({
         "type": "tool-result",
-        "toolCallId": id,
+        "toolCallId": upstream_call_id(id),
         "toolName": CALL,
         "result": result,
         "experimental_content": [{ "type": "text", "text": text }],
@@ -252,7 +302,7 @@ pub(crate) fn handle_exec(
                     }
                 };
                 let cid = {
-                    let raw = proto::pb_str(&a, f::CALL_ID).replace('\n', "__");
+                    let raw = expose_call_id(&proto::pb_str(&a, f::CALL_ID));
                     if raw.is_empty() {
                         // Requirement 5.4: the id the caller echoes back must map
                         // one-to-one onto this call. The exec id is unique within
@@ -347,4 +397,52 @@ pub(crate) fn handle_exec(
         }
     }
     unavailable(seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expose_call_id, upstream_call_id};
+
+    #[test]
+    fn a_safe_call_id_is_passed_through_untouched() {
+        for id in [
+            "toolu_bdrk_01LUtcKP41ZGCMSCXQx3EZtk",
+            "0_tool_8c9c42b9-91a4",
+            "call_1",
+        ] {
+            assert_eq!(expose_call_id(id), id);
+            assert_eq!(upstream_call_id(id), id);
+        }
+    }
+
+    #[test]
+    fn a_gpt_call_id_survives_the_round_trip() {
+        let raw = "call_f881f887c2774114a4b57066309cfcb0\nfc_0bc8d2bc635b7f4c016b10d958";
+        let exposed = expose_call_id(raw);
+        assert_ne!(exposed, raw);
+        assert!(!exposed.contains('\n'));
+        assert!(exposed.chars().all(|c| c.is_ascii_graphic()));
+        assert_eq!(upstream_call_id(&exposed), raw);
+    }
+
+    #[test]
+    fn an_id_that_already_carries_the_marker_is_escaped_again() {
+        // Otherwise the round trip would decode it into different bytes.
+        let raw = "halo_id_abcd";
+        let exposed = expose_call_id(raw);
+        assert_ne!(exposed, raw);
+        assert_eq!(upstream_call_id(&exposed), raw);
+    }
+
+    #[test]
+    fn an_id_the_caller_invented_is_not_rewritten() {
+        assert_eq!(upstream_call_id("halo_id_zz"), "halo_id_zz");
+        assert_eq!(upstream_call_id(""), "");
+        assert_eq!(upstream_call_id("call_made_up"), "call_made_up");
+    }
+
+    #[test]
+    fn an_empty_upstream_id_stays_empty_so_the_fallback_applies() {
+        assert_eq!(expose_call_id(""), "");
+    }
 }

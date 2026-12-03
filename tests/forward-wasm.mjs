@@ -1492,6 +1492,50 @@ test("an exhausted continuation budget stops a thinking turn instead of looping"
   assert.equal(run.diagnostics.continues, 0)
 })
 
+test("a call id the upstream issues with a newline is restored when the result returns", () => {
+  // GPT models issue ids such as "call_<hex>" + newline + "fc_<hex>". Handing that
+  // to a caller verbatim puts a control character into a value that ends up in
+  // client logs, so the plugin escapes it. The upstream still matches a tool result
+  // against the id it issued, so the escape must be exactly reversible: the lossy
+  // rewrite shipped since 0.1.0 made every GPT second tool round fail with
+  // "invalid_argument: Unable to reach the model provider".
+  const rawId = "call_abc\nfc_def"
+  const body = (messages) => ({
+    model: "gpt-5.1",
+    messages,
+    tools: [{type: "function", function: {name: "lookup"}}],
+  })
+  const first = hostRun({
+    body: body([{role: "user", content: "fixture"}]),
+    attempts: [{chunks: [tool(rawId), toolCount(1), end()]}],
+  })
+  const call = first.frames.flatMap((row) => row.choices[0].delta.tool_calls ?? [])[0]
+  assert.equal(call.function.name, "lookup")
+  assert.ok(!call.id.includes(String.fromCharCode(10)), "the caller never sees a control character in an id")
+  assert.ok(call.id.startsWith("halo_id_"))
+
+  const second = hostRun({
+    body: body([
+      {role: "user", content: "fixture"},
+      {role: "assistant", content: null, tool_calls: [{
+        id: call.id, type: "function",
+        function: {name: "lookup", arguments: JSON.stringify({key: "alpha"})},
+      }]},
+      {role: "tool", tool_call_id: call.id, content: "42"},
+    ]),
+    // The transcript never travels in the request body: the upstream has to ask
+    // for each blob, so the test asks for all of them and then inspects what came
+    // back. That is the only place the restored id is observable.
+    attempts: [{chunks: [content("42"), end()], kvLookup: "all"}],
+  })
+  assert.equal(second.done, true)
+  const sent = second.appended.map((entry) => entry.message.toString("utf8")).join("")
+  // The transcript is JSON, so a newline inside an id travels escaped.
+  const escaped = JSON.stringify(rawId).slice(1, -1)
+  assert.ok(sent.includes(escaped), "the upstream id is restored byte for byte")
+  assert.ok(!sent.includes(call.id), "the escaped form never reaches the upstream")
+})
+
 test("tool_choice none still disables the tool catalogue", () => {
   const run = hostRun({
     body: {

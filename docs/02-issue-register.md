@@ -250,14 +250,35 @@ Err(error) if !max_mode && !out.started
 - **证据**：真实单工具回合的 exec 只有字段 `[19, 36, 55]`（36 = MCP 目录，19/55 为上游新增的未知字段），插件应答后 `expected=1 answered=1 emitted=0`，`tool_batch_ready` 判定直接以 `cursor_tool_calls_unavailable` 收场。
 - **问题**：`None` 同时表示「插件自己应答了」与「拒绝执行」，调用点用 `!has(EXEC_ENVIRONMENT)` 区分，于是 MCP 握手也被计为一次拒绝，批次在模型给出任何调用前就被判为「全被拒」。
 
+## 十一、v0.2.3 专项（输出正确性、成本口径与模型兼容）
+
+### N-10 GPT 系列的工具结果回传被改写了 id（P0）
+
+**状态**：`FIXED`。`tools::expose_call_id` 只放行 `[A-Za-z0-9_.:-]` 的安全 id，其余（含换行）以 `halo_id_` 前缀 + 十六进制交给调用方；`tools::upstream_call_id` 在回传时还原成上游原始字节。测试：`tools::tests` 4 项 + 集成 `a call id the upstream issues with a newline is restored when the result returns`。
+
+- **证据**：真实 `gpt-5.1`/`gpt-5.6-sol`/`gpt-5.5`/`gpt-5.4` 的「第二轮带工具结果」稳定失败，错误为 `invalid_argument: Unable to reach the model provider`；第二轮只回 assistant 的 `tool_calls`（不带 `role:"tool"`）则 200。上游 call id 实测为 `call_<hex>` + 换行 + `fc_<hex>`，Claude/Gemini 的 id 不含控制字符。
+- **问题**：`src/tools.rs` 自 0.1.0 起把 id 里的换行替换成 `__` 再交给调用方，调用方回传后原样发给上游，上游按 id 匹配工具结果 → 匹配失败。由于形状仍合法，Claude/Gemini/Kimi 不受影响，缺陷长期潜伏。
+- **测试口径**：仅在 stub 宿主上断言不可信，必须用真实 GPT 模型跑「工具 → 结果 → 第二轮作答」；`scripts/model-matrix.mjs` 的 `multitool`／`toolfail` 用例覆盖。
+
+其它 0.2.3 改动（详细数据见 docs/15 与 CHANGELOG）：
+
+| 需求 | 改动 | 位置 |
+| --- | --- | --- |
+| 1 跨增量去重 | `ResumeFilter`：候选起点收敛、400 字节窗口、1.5 s 持有上限；`resumeDroppedBytes` 上报被删字节 | `src/resume.rs`、`src/chat.rs` |
+| 3 attempt 级成本 | `attemptDetails`/`upstreamCuts`/`replays`/`usageMissing`/`tokenRefreshes`/`maxModeSwitches`/`recoveryWaitsMs` | `src/diagnostics.rs` |
+| 4 慢推理续接 | 已发推理的回合不再冷重放，改走续接（把思考折回上下文）；预算耗尽后不再开新请求 | `src/stream.rs`、`src/chat.rs` |
+| 6 协议边界 | `protocol::unsupported` 逐参数报告真实支持边界，影响正确性的项随首帧 notice 下发 | `src/protocol.rs` |
+| 8 结构 | 按职责拆出 request/tools/recovery/resume 四个模块 | `src/*.rs` |
+
 ## 汇总
+
 
 | 严重度 | 数量 | 编号 |
 | --- | --- | --- |
-| P0 | 13 | 01, 02, 06, 07, 10, 11, 17, 22, N-01, N-02, N-03, N-04, N-09 |
+| P0 | 14 | 01, 02, 06, 07, 10, 11, 17, 22, N-01, N-02, N-03, N-04, N-09, N-10 |
 | P1 | 16 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21, N-05, N-06, N-07, N-08 |
 | P2 | 4 | 13, 15, 23, 24 |
-| 合计 | 33 | 0.1.13 基线 24 项 + 0.2.1 追加 N-01 + 0.2.2 复核追加 N-02…N-09 |
+| 合计 | 34 | 0.1.13 基线 24 项 + 0.2.1 追加 N-01 + 0.2.2 复核追加 N-02…N-09 + 0.2.3 追加 N-10 |
 
 ## 实施顺序
 
