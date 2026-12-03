@@ -69,6 +69,11 @@ pub struct Record {
     pub recovery_waits_ms: i64,
     /// Whether the resumed attempt ran with the duplicate filter armed.
     pub resume_filter: bool,
+    /// Bytes the resume filter discarded as a confirmed repeat. Reported so a
+    /// real-request test can compare it against the delivered length: the filter
+    /// claims it never eats real output, and this is the number that would give
+    /// it away if it did.
+    pub resume_dropped_bytes: u64,
     /// Time until the SSE head went out; `None` when the request never streamed.
     pub head_ms: Option<i64>,
     /// Time until the first visible text or reasoning delta.
@@ -230,6 +235,7 @@ impl Record {
             "maxModeSwitches": self.max_mode_switches,
             "recoveryWaitsMs": self.recovery_waits_ms,
             "resumeFilter": self.resume_filter,
+            "resumeDroppedBytes": self.resume_dropped_bytes,
             "headMs": self.head_ms,
             "firstTextMs": self.first_text_ms,
             "lastTextMs": self.last_text_ms,
@@ -268,6 +274,7 @@ impl Record {
             max_mode_switches: value["maxModeSwitches"].as_u64().unwrap_or(0) as u32,
             recovery_waits_ms: value["recoveryWaitsMs"].as_i64().unwrap_or(0),
             resume_filter: value["resumeFilter"].as_bool().unwrap_or(false),
+            resume_dropped_bytes: value["resumeDroppedBytes"].as_u64().unwrap_or(0),
             head_ms: value["headMs"].as_i64(),
             first_text_ms: value["firstTextMs"].as_i64(),
             last_text_ms: value["lastTextMs"].as_i64(),
@@ -392,6 +399,7 @@ mod tests {
             max_mode_switches: 1,
             recovery_waits_ms: 750,
             resume_filter: true,
+            resume_dropped_bytes: 240,
             head_ms: Some(120),
             first_text_ms: Some(900),
             last_text_ms: Some(4100),

@@ -112,6 +112,11 @@ pub struct ResumeFilter {
     /// When the hold started, in the caller clock.
     started_at: Option<i64>,
     active: bool,
+    /// Bytes discarded as a confirmed repeat, for reporting only. Requirement 1
+    /// asks for a bounded filter that never eats real output; a non-zero counter
+    /// here is the evidence that the filter actually acted, and a report can
+    /// compare it against the delivered length instead of trusting the filter.
+    dropped: usize,
 }
 
 impl ResumeFilter {
@@ -182,6 +187,7 @@ impl ResumeFilter {
         if expired {
             // Out of time: commit to the longest repeat found so far. Everything
             // still held is inside it, so nothing is emitted.
+            self.dropped = self.dropped.saturating_add(self.pending.len());
             self.release();
             return String::new();
         }
@@ -207,9 +213,18 @@ impl ResumeFilter {
         if self.pending.len() > repeat {
             self.release_from(repeat)
         } else {
+            self.dropped = self.dropped.saturating_add(self.pending.len());
             self.release();
             String::new()
         }
+    }
+
+    /// Bytes the filter discarded as a confirmed repeat.
+    ///
+    /// Reporting only: it lets a test or a report compare "bytes dropped" with
+    /// "bytes delivered" instead of taking the filter's word for it.
+    pub fn dropped(&self) -> usize {
+        self.dropped
     }
 
     /// Offsets in the tail where a qualifying repeat may start.
@@ -254,6 +269,7 @@ impl ResumeFilter {
 
     fn release_from(&mut self, at: usize) -> String {
         let rest = self.pending[at..].to_string();
+        self.dropped = self.dropped.saturating_add(at);
         self.release();
         rest
     }
@@ -428,6 +444,29 @@ mod tests {
             "completely different"
         );
         assert_eq!(filter.flush(), "");
+    }
+
+    #[test]
+    fn the_dropped_counter_matches_what_was_removed() {
+        // The counter exists so a report can compare bytes dropped against bytes
+        // delivered instead of trusting the filter. It must equal the repeat
+        // length, no more and no less.
+        let mut filter = resumed("the quick brown fox jumps over the lazy dog");
+        assert_eq!(filter.push("the quick brown fox ", 0), "");
+        assert_eq!(filter.push("jumps over the lazy dog tail", 100), " tail");
+        assert_eq!(
+            filter.dropped(),
+            "the quick brown fox jumps over the lazy dog".len()
+        );
+    }
+
+    #[test]
+    fn a_released_non_repeat_drops_nothing() {
+        // The safe direction: when the filter cannot confirm a repeat it releases
+        // everything and reports zero dropped bytes.
+        let mut filter = resumed("previously emitted text goes here");
+        assert_eq!(filter.push("brand new words", 0), "brand new words");
+        assert_eq!(filter.dropped(), 0);
     }
 
     #[test]

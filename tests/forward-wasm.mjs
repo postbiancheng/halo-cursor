@@ -1231,6 +1231,32 @@ test("a repeat split across frames is not streamed twice", () => {
   assert.equal(replyText(run), "alpha beta gamma delta epsilon plus new")
 })
 
+test("the dropped-byte counter matches the repeat the filter removed", () => {
+  // Requirement 1 asks for a bounded filter; a report also has to be able to
+  // prove the filter only ever removed a repeat. The record therefore carries
+  // how many bytes it dropped, and here that number is exactly the tail that was
+  // sent twice.
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("the quick brown fox jumps over the lazy dog")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("the quick brown fox jumps over the lazy dog and then new words"), end()]},
+    ],
+  })
+  assert.equal(replyText(run), "the quick brown fox jumps over the lazy dog and then new words")
+  assert.equal(run.diagnostics.continues, 1)
+  assert.equal(run.diagnostics.resumeDroppedBytes, "the quick brown fox jumps over the lazy dog".length)
+})
+
+test("a resume that dropped nothing reports zero dropped bytes", () => {
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("first half of the answer")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("a completely different continuation"), end()]},
+    ],
+  })
+  assert.equal(run.diagnostics.resumeDroppedBytes, 0)
+})
+
 test("a resumed reply that repeats nothing is emitted untouched", () => {
   const run = hostRun({
     attempts: [

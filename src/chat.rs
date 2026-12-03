@@ -105,6 +105,14 @@ struct StreamOut<'a> {
     /// Bounded duplicate filter for a resumed generation (requirement 6.5).
     /// Inactive for every normal request, so it costs nothing there.
     resume: resume::ResumeFilter,
+    /// Bytes the resume filter has discarded so far, mirrored here because the
+    /// filter is replaced at every continuation and the diagnostic record needs
+    /// the running total rather than the last filter's count.
+    resume_dropped: u64,
+    /// The value `resume.dropped()` had the last time it was folded into
+    /// `resume_dropped`. The filter reports a cumulative count, so the fold has
+    /// to take the difference or the same bytes get counted again.
+    resume_dropped_seen: u64,
     /// A one-off note attached to the first frame (for example "this model is
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
@@ -186,7 +194,27 @@ impl StreamOut<'_> {
     /// empty string even though the delta carried text: those bytes are not
     /// lost, they are released by a later delta or by the hold deadline.
     fn trim_resume(&mut self, text: &str, now: i64) -> String {
-        self.resume.push(text, now)
+        let out = self.resume.push(text, now);
+        self.fold_resume_dropped();
+        out
+    }
+
+    /// Move whatever the current filter has discarded into the running total.
+    /// Called after every push and again right before the filter is replaced, so
+    /// a continuation never loses the count of the filter it retires.
+    fn fold_resume_dropped(&mut self) {
+        let current = self.resume.dropped() as u64;
+        self.resume_dropped = self
+            .resume_dropped
+            .saturating_add(current.saturating_sub(self.resume_dropped_seen));
+        self.resume_dropped_seen = current;
+    }
+
+    /// Bytes the resume filter removed across every continuation of this
+    /// generation. A script compares it with what it actually received to prove
+    /// the filter only ever removed a repeat.
+    fn resume_dropped(&self) -> u64 {
+        self.resume_dropped
     }
 
     fn record_usage(&mut self, usage: Option<UsageState>) {
@@ -200,6 +228,7 @@ impl StreamOut<'_> {
         // has to be released now: holding it past the end of the stream would
         // drop real output. A qualifying repeat is still removed here.
         let released = self.resume.flush();
+        self.fold_resume_dropped();
         if !released.is_empty() {
             self.conversation.text.push_str(&released);
             self.emit(json!({"content": released}), Value::Null, None)?;
@@ -363,6 +392,8 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         usage: UsageState::default(),
         max_output_bytes: timeouts.max_output_bytes,
         resume: resume::ResumeFilter::inactive(),
+        resume_dropped: 0,
+        resume_dropped_seen: 0,
         notice: match (model_note, parameter_note) {
             (Some(model), Some(params)) => Some(format!("{model}；{params}")),
             (Some(one), None) | (None, Some(one)) => Some(one),
@@ -603,6 +634,10 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 // Requirement 6.5: the resumed generation can restart inside the
                 // sentence it was handed, so hold the tail of what was already
                 // emitted and drop the repeat before it reaches the caller.
+                // Fold the retired filter's count in first: the new filter starts
+                // from zero and would otherwise hide what this one discarded.
+                out.fold_resume_dropped();
+                diag.resume_dropped_bytes = out.resume_dropped;
                 out.resume = resume::ResumeFilter::after_continuation(
                     out.conversation.tail(resume::RESUME_OVERLAP_LIMIT),
                 );
@@ -789,6 +824,7 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
             match decision {
                 EndDecision::FinishTools | EndDecision::Finish => {
                     out.finish(true, usage.take())?;
+                    diag.resume_dropped_bytes = out.resume_dropped();
                     return Ok(AttemptEnd::Finished);
                 }
                 other => return Ok(outcome(other, usage.take(), None)),
@@ -972,10 +1008,12 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                 match decision {
                     EndDecision::Finish => {
                         out.finish(false, usage.take())?;
+                        diag.resume_dropped_bytes = out.resume_dropped();
                         return Ok(AttemptEnd::Finished);
                     }
                     EndDecision::FinishTools => {
                         out.finish(true, usage.take())?;
+                        diag.resume_dropped_bytes = out.resume_dropped();
                         return Ok(AttemptEnd::Finished);
                     }
                     other => return Ok(outcome(other, usage.take(), None)),

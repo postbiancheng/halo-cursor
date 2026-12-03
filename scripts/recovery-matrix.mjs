@@ -157,6 +157,25 @@ const TASKS = [
     },
   },
   {
+    // The four short tasks above only ever needed one continuation, which cannot
+    // separate a cap of 2 from a cap of 5. This one asks for a body long enough
+    // that a single 30 s connection cannot carry it, so the rung's cap is what
+    // decides whether the task finishes.
+    name: "longarticle",
+    prompt:
+      "写一篇不少于 4500 字的中文技术说明，主题是 TCP 拥塞控制从 Tahoe 到 BBR 的演进。第一行只写 BEGIN-BODY，最后一行只写 END-BODY。直接输出正文，不要先规划字数，不要标题，不要分点，连续成段。",
+    check: (text) => {
+      const start = text.indexOf("BEGIN-BODY")
+      const end = text.indexOf("END-BODY")
+      if (start < 0) return { ok: false, detail: "no BEGIN-BODY marker" }
+      if (end < 0) return { ok: false, detail: "no END-BODY marker (truncated body)" }
+      const body = text.slice(start + "BEGIN-BODY".length, end).trim()
+      const length = [...body].length
+      if (length < 4000) return { ok: false, detail: length + " chars between markers, wanted at least 4000" }
+      return { ok: true, detail: length + " chars between markers" }
+    },
+  },
+  {
     name: "numbered",
     prompt:
       "请输出一个从 1 到 40 的编号列表，每行格式严格为“数字. 内容”，内容用一句话说明该数字的用途。不要输出任何其他文字，不要重复编号，不要跳号。",
@@ -456,7 +475,16 @@ async function main() {
   console.log("host  : " + HOST)
   console.log("model : " + MODEL)
   console.log("ladder: " + LADDER.join(", "))
-  const tasks = TASKS.slice(0, TASK_LIMIT)
+  // HALO_CURSOR_MATRIX_ONLY selects tasks by name, which is how a single long
+  // task can be swept across the whole ladder without paying for the short ones.
+  const only = String(process.env.HALO_CURSOR_MATRIX_ONLY || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean)
+  const tasks = only.length
+    ? TASKS.filter((item) => only.includes(item.name))
+    : TASKS.slice(0, TASK_LIMIT)
+  if (!tasks.length) die("HALO_CURSOR_MATRIX_ONLY matched no task")
   console.log("tasks : " + tasks.map((item) => item.name).join(", "))
 
   const before = await settingsRow()

@@ -41,13 +41,22 @@ const TIMEOUT_MS = Number(process.env.HALO_CURSOR_MODEL_TIMEOUT_MS || 300000)
 const CLIENT_UA = "cursor-agent/2026.09.26 (Halo-Cursor-matrix; darwin)"
 const DIAG_PREFIX = ": halo-cursor-diagnostics "
 
+/**
+ * Model specs, optionally with a reasoning effort: "claude-opus-5-5@high".
+ *
+ * Requirement 5 asks for plain mode, reasoning mode and several efforts to be
+ * covered separately. Encoding the effort in the spec keeps one row per
+ * (model, effort) pair instead of hiding the distinction inside the runner.
+ */
 const DEFAULT_MODELS = ["auto", "claude-sonnet-4-5", "gpt-5.1", "gemini-2.5-flash", "kimi-k3"]
 const MODELS = String(process.env.HALO_CURSOR_MODELS || "")
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean)
 const MODEL_LIST = MODELS.length ? MODELS : DEFAULT_MODELS
-const TASKS = String(process.env.HALO_CURSOR_MODEL_TASKS || "chat,code,tool,multitool")
+const TASKS = String(
+  process.env.HALO_CURSOR_MODEL_TASKS || "chat,longcode,tool,multitool,toolfail",
+)
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean)
@@ -118,6 +127,22 @@ function resolveModel(byId, wanted) {
   return null
 }
 
+/**
+ * Splits "id@effort" into the model id and the effort.
+ *
+ * A model id may itself contain "@" (claude-opus-5-5@300k), so the effort is
+ * only taken when the tail is one of the names the catalog actually advertises.
+ */
+const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+function splitSpec(spec) {
+  const at = spec.lastIndexOf("@")
+  if (at > 0) {
+    const tail = spec.slice(at + 1)
+    if (EFFORTS.has(tail)) return { id: spec.slice(0, at), effort: tail }
+  }
+  return { id: spec, effort: null }
+}
+
 // --- request helper ---------------------------------------------------------
 
 /**
@@ -146,6 +171,7 @@ async function completion(model, messages, options = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
   const body = { model, stream: true, messages }
+  if (options.effort) body.reasoning_effort = options.effort
   if (options.tools) {
     body.tools = options.tools
     body.tool_choice = "auto"
@@ -365,28 +391,55 @@ function checkCode(state) {
   return { ok: true, detail: fence[1].split("\n").length + " lines parse" }
 }
 
+const LONG_CODE_PROMPT =
+  "请输出一个完整的 JavaScript 模块：实现一个基于数组的栈 Stack，包含 push、pop、peek、size 四个方法，再实现一个使用它的 balancedBrackets(text) 函数，判断括号是否配对。要求写出全部实现代码，不要省略号，不要只给骨架，最后附 module.exports。只输出一个 js 代码块。"
+
+function checkLongCode(state) {
+  const fence = state.text.match(/```(?:js|javascript)?\n([\s\S]*?)```/)
+  if (!fence) return { ok: false, detail: "no fenced js block" }
+  const body = fence[1]
+  try {
+    new Function(body)
+  } catch (err) {
+    return { ok: false, detail: "does not parse: " + err.message }
+  }
+  for (const required of ["push", "pop", "peek", "balancedBrackets", "module.exports"]) {
+    if (!new RegExp(required).test(body)) return { ok: false, detail: required + " missing" }
+  }
+  const lines = body.split("\n").filter((line) => line.trim()).length
+  if (lines < 30) return { ok: false, detail: lines + " non-empty lines, wanted a full module" }
+  return { ok: true, detail: lines + " lines parse" }
+}
+
 const TASK_DEFS = {
   chat: {
     name: "chat",
-    run: async (model) => {
-      const state = await request(model, [{ role: "user", content: CHAT_PROMPT }])
+    run: async (model, options) => {
+      const state = await request(model, [{ role: "user", content: CHAT_PROMPT }], options)
       return { state, verdict: checkChat(state) }
     },
   },
   code: {
     name: "code",
-    run: async (model) => {
-      const state = await request(model, [{ role: "user", content: CODE_PROMPT }])
+    run: async (model, options) => {
+      const state = await request(model, [{ role: "user", content: CODE_PROMPT }], options)
       return { state, verdict: checkCode(state) }
+    },
+  },
+  longcode: {
+    name: "longcode",
+    run: async (model, options) => {
+      const state = await request(model, [{ role: "user", content: LONG_CODE_PROMPT }], options)
+      return { state, verdict: checkLongCode(state) }
     },
   },
   tool: {
     name: "tool",
-    run: async (model) => {
+    run: async (model, options) => {
       const state = await request(
         model,
         [{ role: "user", content: "调用 lookup 工具查询 key 为 alpha 的值。必须先调用工具，不要直接回答。" }],
-        { tools: TOOLS },
+        { ...options, tools: TOOLS },
       )
       if (!state.calls.length) {
         return { state, verdict: { ok: false, detail: "no tool call returned" } }
@@ -411,11 +464,11 @@ const TASK_DEFS = {
   },
   multitool: {
     name: "multitool",
-    run: async (model) => {
+    run: async (model, options) => {
       const first = await request(
         model,
         [{ role: "user", content: "调用 lookup 工具查询 key 为 alpha 的值，然后把结果告诉我是多少。" }],
-        { tools: TOOLS },
+        { ...options, tools: TOOLS },
       )
       if (!first.calls.length) {
         return { state: first, verdict: { ok: false, detail: "round 1 returned no tool call" } }
@@ -428,7 +481,7 @@ const TASK_DEFS = {
           assistantToolMessage(first),
           ...answered,
         ],
-        { tools: TOOLS },
+        { ...options, tools: TOOLS },
       )
       const combined = first.text + second.text
       if (!/42/.test(combined)) {
@@ -437,14 +490,42 @@ const TASK_DEFS = {
       return { state: second, verdict: { ok: true, detail: "rounds=2 result carried" } }
     },
   },
+  toolfail: {
+    name: "toolfail",
+    run: async (model, options) => {
+      const prompt = "调用 lookup 工具查询 key 为 gamma 的值，然后把结果告诉我。"
+      const first = await request(model, [{ role: "user", content: prompt }], { ...options, tools: TOOLS })
+      if (!first.calls.length) {
+        return { state: first, verdict: { ok: false, detail: "round 1 returned no tool call" } }
+      }
+      const answered = first.calls.map((call) => toolMessage(call))
+      const second = await request(
+        model,
+        [ { role: "user", content: prompt }, assistantToolMessage(first), ...answered ],
+        { ...options, tools: TOOLS },
+      )
+      if (!second.text.trim()) {
+        return { state: second, verdict: { ok: false, detail: "round 2 said nothing about the failed lookup" } }
+      }
+      // gamma is deliberately absent from VALUES, so the tool reports an error.
+      // The model has to surface that failure; inventing a number is the defect.
+      if (/42|7/.test(second.text)) {
+        return { state: second, verdict: { ok: false, detail: "invented a value for a failed lookup: " + second.text.slice(0, 80) } }
+      }
+      if (!/unknown key|not found|找不到|没有|无法|失败|unknown|missing/i.test(second.text)) {
+        return { state: second, verdict: { ok: false, detail: "did not report the failure: " + second.text.slice(0, 80) } }
+      }
+      return { state: second, verdict: { ok: true, detail: "failure reported, nothing invented" } }
+    },
+  },
 }
 
 // --- runner -----------------------------------------------------------------
 
 const pad = (value, width) => String(value).padEnd(width)
 
-async function runTask(model, taskDef) {
-  const result = await taskDef.run(model)
+async function runTask(model, taskDef, options = {}) {
+  const result = await taskDef.run(model, options)
   const state = result.state
   let verdict = result.verdict
   if (state.status !== 200 || state.error) {
@@ -468,7 +549,8 @@ async function main() {
   let failures = 0
 
   for (const wanted of MODEL_LIST) {
-    const resolved = resolveModel(byId, wanted)
+    const spec = splitSpec(wanted)
+    const resolved = resolveModel(byId, spec.id)
     if (!resolved) {
       console.log("")
       console.log("=== " + wanted + " ===")
@@ -476,14 +558,30 @@ async function main() {
       rows.push({ model: wanted, task: "-", bucket: "ABSENT", detail: "not in catalog" })
       continue
     }
+    const label = spec.effort ? resolved.id + "@" + spec.effort : resolved.id
     console.log("")
-    console.log("=== " + resolved.id + " ===")
+    console.log("=== " + label + " ===")
+    if (spec.effort) {
+      // The catalog advertises which efforts a model accepts; sending one it does
+      // not list would measure the host's validation rather than the plugin.
+      const offered = (resolved.model && resolved.model.reasoning_efforts) || null
+      if (offered && !offered.includes(spec.effort)) {
+        console.log("  UNSUPPORTED effort " + spec.effort + " (model offers " + offered.join("/") + ")")
+        rows.push({ model: label, task: "-", bucket: "UNSUPPORTED", detail: "effort not offered" })
+        continue
+      }
+      if (offered === null && resolved.model && resolved.model.supports_reasoning === false) {
+        console.log("  UNSUPPORTED effort " + spec.effort + " (model is not a reasoning model)")
+        rows.push({ model: label, task: "-", bucket: "UNSUPPORTED", detail: "not a reasoning model" })
+        continue
+      }
+    }
     for (const taskName of TASKS) {
       const taskDef = TASK_DEFS[taskName]
       if (!taskDef) die("unknown task: " + taskName)
-      const outcome = await runTask(resolved.id, taskDef)
+      const outcome = await runTask(resolved.id, taskDef, { effort: spec.effort })
       if (outcome.bucket === "FAIL") failures += 1
-      rows.push({ model: resolved.id, task: taskName, bucket: outcome.bucket, detail: outcome.detail })
+      rows.push({ model: label, task: taskName, bucket: outcome.bucket, detail: outcome.detail })
       console.log(
         "  " + pad(outcome.bucket, 7) + pad(taskName, 11) + outcome.detail,
       )
@@ -496,7 +594,7 @@ async function main() {
   const buckets = {}
   for (const row of rows) buckets[row.bucket] = (buckets[row.bucket] || 0) + 1
   console.log(JSON.stringify(buckets))
-  for (const bucket of ["DENIED", "ABSENT"]) {
+  for (const bucket of ["DENIED", "ABSENT", "UNSUPPORTED"]) {
     const affected = rows.filter((row) => row.bucket === bucket).map((row) => row.model)
     if (affected.length) {
       console.log(bucket + " (not a plugin defect): " + [...new Set(affected)].join(", "))
