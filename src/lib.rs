@@ -9,7 +9,10 @@ mod models;
 mod proto;
 mod proto_fields;
 mod protocol;
+mod recovery;
+mod request;
 mod stream;
+mod tools;
 mod usage;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};

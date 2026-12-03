@@ -341,3 +341,175 @@ function assistantToolMessage(state) {
     })),
   }
 }
+
+// --- tasks ------------------------------------------------------------------
+
+const CHAT_PROMPT = "用一句话解释什么是 HTTP 分块传输编码，不超过 40 个字。"
+const CODE_PROMPT =
+  "请输出一个完整的 JavaScript 函数，函数名为 sumPrimes，接收 n 并返回小于 n 的所有质数之和，附带 module.exports。只输出一个 js 代码块，不要省略号，不要解释。"
+
+function checkChat(state) {
+  if (!state.text.trim()) return { ok: false, detail: "empty answer" }
+  return { ok: true, detail: [...state.text].length + " chars" }
+}
+
+function checkCode(state) {
+  const fence = state.text.match(/```(?:js|javascript)?\n([\s\S]*?)```/)
+  if (!fence) return { ok: false, detail: "no fenced js block" }
+  try {
+    new Function(fence[1])
+  } catch (err) {
+    return { ok: false, detail: "does not parse: " + err.message }
+  }
+  if (!/sumPrimes/.test(fence[1])) return { ok: false, detail: "sumPrimes missing" }
+  return { ok: true, detail: fence[1].split("\n").length + " lines parse" }
+}
+
+const TASK_DEFS = {
+  chat: {
+    name: "chat",
+    run: async (model) => {
+      const state = await request(model, [{ role: "user", content: CHAT_PROMPT }])
+      return { state, verdict: checkChat(state) }
+    },
+  },
+  code: {
+    name: "code",
+    run: async (model) => {
+      const state = await request(model, [{ role: "user", content: CODE_PROMPT }])
+      return { state, verdict: checkCode(state) }
+    },
+  },
+  tool: {
+    name: "tool",
+    run: async (model) => {
+      const state = await request(
+        model,
+        [{ role: "user", content: "调用 lookup 工具查询 key 为 alpha 的值。必须先调用工具，不要直接回答。" }],
+        { tools: TOOLS },
+      )
+      if (!state.calls.length) {
+        return { state, verdict: { ok: false, detail: "no tool call returned" } }
+      }
+      if (state.calls.length !== 1) {
+        return { state, verdict: { ok: false, detail: state.calls.length + " tool calls, wanted 1" } }
+      }
+      const call = state.calls[0]
+      if (!call.id) return { state, verdict: { ok: false, detail: "tool call has no id" } }
+      if (call.name !== "lookup") return { state, verdict: { ok: false, detail: "wrong tool: " + call.name } }
+      let args = null
+      try {
+        args = JSON.parse(call.arguments)
+      } catch {
+        return { state, verdict: { ok: false, detail: "arguments are not JSON: " + call.arguments } }
+      }
+      if (!args || args.key !== "alpha") {
+        return { state, verdict: { ok: false, detail: "arguments lost the key: " + call.arguments } }
+      }
+      return { state, verdict: { ok: true, detail: "lookup(alpha) id=" + call.id.slice(0, 12) } }
+    },
+  },
+  multitool: {
+    name: "multitool",
+    run: async (model) => {
+      const first = await request(
+        model,
+        [{ role: "user", content: "调用 lookup 工具查询 key 为 alpha 的值，然后把结果告诉我是多少。" }],
+        { tools: TOOLS },
+      )
+      if (!first.calls.length) {
+        return { state: first, verdict: { ok: false, detail: "round 1 returned no tool call" } }
+      }
+      const answered = first.calls.map((call) => toolMessage(call))
+      const second = await request(
+        model,
+        [
+          { role: "user", content: "调用 lookup 工具查询 key 为 alpha 的值，然后把结果告诉我是多少。" },
+          assistantToolMessage(first),
+          ...answered,
+        ],
+        { tools: TOOLS },
+      )
+      const combined = first.text + second.text
+      if (!/42/.test(combined)) {
+        return { state: second, verdict: { ok: false, detail: "answer never carried the tool result 42" } }
+      }
+      return { state: second, verdict: { ok: true, detail: "rounds=2 result carried" } }
+    },
+  },
+}
+
+// --- runner -----------------------------------------------------------------
+
+const pad = (value, width) => String(value).padEnd(width)
+
+async function runTask(model, taskDef) {
+  const result = await taskDef.run(model)
+  const state = result.state
+  let verdict = result.verdict
+  if (state.status !== 200 || state.error) {
+    const denial = classifyDenial(state)
+    if (denial) return { bucket: denial, state, detail: String(state.code || state.error).slice(0, 90) }
+    if (!verdict.ok) return { bucket: "FAIL", state, detail: verdict.detail + " | " + String(state.error || "").slice(0, 90) }
+  }
+  if (state.diag && state.diag.partial) {
+    return { bucket: "FAIL", state, detail: "partial reply (" + (state.diag.code || state.diag.endReason) + ")" }
+  }
+  return { bucket: verdict.ok ? "PASS" : "FAIL", state, detail: verdict.detail }
+}
+
+async function main() {
+  console.log("host  : " + HOST)
+  console.log("models: " + MODEL_LIST.join(", "))
+  console.log("tasks : " + TASKS.join(", "))
+
+  const byId = await catalog()
+  const rows = []
+  let failures = 0
+
+  for (const wanted of MODEL_LIST) {
+    const resolved = resolveModel(byId, wanted)
+    if (!resolved) {
+      console.log("")
+      console.log("=== " + wanted + " ===")
+      console.log("  ABSENT  model is not in this account's catalog (not a plugin defect)")
+      rows.push({ model: wanted, task: "-", bucket: "ABSENT", detail: "not in catalog" })
+      continue
+    }
+    console.log("")
+    console.log("=== " + resolved.id + " ===")
+    for (const taskName of TASKS) {
+      const taskDef = TASK_DEFS[taskName]
+      if (!taskDef) die("unknown task: " + taskName)
+      const outcome = await runTask(resolved.id, taskDef)
+      if (outcome.bucket === "FAIL") failures += 1
+      rows.push({ model: resolved.id, task: taskName, bucket: outcome.bucket, detail: outcome.detail })
+      console.log(
+        "  " + pad(outcome.bucket, 7) + pad(taskName, 11) + outcome.detail,
+      )
+      await sleep(1200)
+    }
+  }
+
+  console.log("")
+  console.log("=== summary ===")
+  const buckets = {}
+  for (const row of rows) buckets[row.bucket] = (buckets[row.bucket] || 0) + 1
+  console.log(JSON.stringify(buckets))
+  for (const bucket of ["DENIED", "ABSENT"]) {
+    const affected = rows.filter((row) => row.bucket === bucket).map((row) => row.model)
+    if (affected.length) {
+      console.log(bucket + " (not a plugin defect): " + [...new Set(affected)].join(", "))
+    }
+  }
+
+  if (failures) {
+    console.error("")
+    console.error("MODEL MATRIX FAIL: " + failures + " applicable task(s) failed")
+    process.exit(1)
+  }
+  console.log("")
+  console.log("MODEL MATRIX PASS")
+}
+
+main().catch((err) => die(String(err && err.stack ? err.stack : err)))
