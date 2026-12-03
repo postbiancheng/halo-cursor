@@ -213,7 +213,7 @@ Err(error) if !max_mode && !out.started
 
 ## 十、0.2.x 生产稳定性完善（0.2.2）
 
-核对方法见 `docs/14-production-review.md`。以下 8 项全部由本轮源码复核或真实请求确认，均已修复并带测试。
+核对方法见 `docs/archive/14-production-review.md`。以下 8 项全部由本轮源码复核或真实请求确认，均已修复并带测试。
 
 ### N-02 `classify` 的 `kind` 越出宿主枚举（P0）
 **状态**：`FIXED`。`errors::host_kind()` 把 11 个内部 kind 映射进宿主四变体，`errors::host_view()` 只输出宿主反序列化的五个字段；`policy()` 另带 `detailKind`。测试：`errors::tests::every_plugin_kind_maps_into_the_host_enum` 等 3 项。

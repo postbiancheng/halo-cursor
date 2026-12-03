@@ -39,13 +39,11 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
 | [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
 | [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：83 单测 + 64 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
-| [docs/12-before-after.md](docs/12-before-after.md) | 整改前后对照与兼容性确认 |
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
-| [docs/14-production-review.md](docs/14-production-review.md) | 0.2.2 复核报告：25 项整改逐项复核、N-02…N-09 新发现、测试有效性审计 |
 | [docs/15-stability-report.md](docs/15-stability-report.md) | 长期稳定性报告：任务成功率、首字延迟、断流率、续接成功率、错误分布 |
 | [docs/16-resource-limits.md](docs/16-resource-limits.md) | 资源上限与内存语义：每处缓冲的上限、实测线性内存、能证明什么与不能证明什么 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
-| docs/03–08 | 各阶段实施记录（流式状态、续接工具、协议模型认证用量、资源诊断、工程结构） |
+| [docs/archive/](docs/archive/README.md) | 历史阶段报告（0.1.13–0.2.2 过程记录，结论已被取代） |
 
 ## 构建
 本地、CI 和打包统一使用 rustup，Rust 版本、工具和 WASM target 由 `rust-toolchain.toml` 固定。macOS 同时装有 Homebrew Rust 时，将 `~/.cargo/bin` 放在 Homebrew 的 bin 之前。

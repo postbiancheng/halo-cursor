@@ -28,7 +28,7 @@
 
 ### 文档
 
-- 新增 `docs/14-production-review.md`（25 项整改逐项复核 + N-02…N-09）、`docs/16-resource-limits.md`（内存语义与资源上限实测）、`docs/15-stability-report.md`（长期稳定性报告）。
+- 新增 `docs/archive/14-production-review.md`（25 项整改逐项复核 + N-02…N-09）、`docs/16-resource-limits.md`（内存语义与资源上限实测）、`docs/15-stability-report.md`（长期稳定性报告）。
 - `docs/02-issue-register.md` 汇总更新为 33 项（P0 13 / P1 16 / P2 4）；`docs/13-open-issues.md` 增至 A 类 11 项、B 类 8 项、C 类 7 项。
 
 ### 已知限制
