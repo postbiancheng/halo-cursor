@@ -260,6 +260,14 @@ Err(error) if !max_mode && !out.started
 - **问题**：`src/tools.rs` 自 0.1.0 起把 id 里的换行替换成 `__` 再交给调用方，调用方回传后原样发给上游，上游按 id 匹配工具结果 → 匹配失败。由于形状仍合法，Claude/Gemini/Kimi 不受影响，缺陷长期潜伏。
 - **测试口径**：仅在 stub 宿主上断言不可信，必须用真实 GPT 模型跑「工具 → 结果 → 第二轮作答」；`scripts/model-matrix.mjs` 的 `multitool`／`toolfail` 用例覆盖。
 
+### N-11 纯推理回合被冷重放，慢思考任务结构性必败（P0）
+
+**状态**：`FIXED`。`silent_restart` 增加「未发过推理」条件，`can_recover` 从「没写过正文就不续接」改为「完全没产出才不续接」，于是只推理过的回合走续接：`pending_reasoning()` 把已产生的思考折回上下文，下一轮接着想而不是从头想。测试：改写 `a_reasoning_only_cut_is_continued_and_stops_at_the_continuation_cap`、`a_thought_is_resumed_rather_than_replayed`，新增 `a_tool_turn_that_only_thought_is_still_never_continued`、`an_exhausted_budget_never_opens_another_request`，集成 `a cut during reasoning is resumed as thought instead of replayed cold`、`an exhausted continuation budget stops a thinking turn instead of looping`。
+
+- **证据**：1200 字自计数任务连跑 3 次全部失败且完全一致——`content=0`、`reasoning≈7000`、`attempts=3`、`replays=2`、`upstreamCuts=3`、`endReason=transport_cut`；同一 prompt 降到 300 字（思考 <30 s）即成功。真实接口抓到的推理片段前后不重复，证明冷重放后确实从头再想，而不是接着上次。
+- **问题**：0.2.2 把「没写过正文」等同于「什么都没发出去」。只推理过的回合被判定为零产出，走 `Restart` 冷重放：已发给调用方、已经计费的思考被丢弃，30 秒后再断，预算耗尽后必然 0 正文。慢推理模型 + 长任务因此结构性不可完成。
+- **代价**：只推理后不再直接失败，而是多花一次上游请求；额外消耗逐 attempt 记在 `attemptDetails` 并汇总进 `extraInputTokens`/`extraOutputTokens`。续接仍受 `maxStreamContinues`（默认 2）与 600 秒恢复预算约束。
+
 其它 0.2.3 改动（详细数据见 docs/15 与 CHANGELOG）：
 
 | 需求 | 改动 | 位置 |
@@ -275,10 +283,10 @@ Err(error) if !max_mode && !out.started
 
 | 严重度 | 数量 | 编号 |
 | --- | --- | --- |
-| P0 | 14 | 01, 02, 06, 07, 10, 11, 17, 22, N-01, N-02, N-03, N-04, N-09, N-10 |
+| P0 | 15 | 01, 02, 06, 07, 10, 11, 17, 22, N-01, N-02, N-03, N-04, N-09, N-10, N-11 |
 | P1 | 16 | 03, 04, 05, 08, 09, 12, 14, 16, 18, 19, 20, 21, N-05, N-06, N-07, N-08 |
 | P2 | 4 | 13, 15, 23, 24 |
-| 合计 | 34 | 0.1.13 基线 24 项 + 0.2.1 追加 N-01 + 0.2.2 复核追加 N-02…N-09 + 0.2.3 追加 N-10 |
+| 合计 | 35 | 0.1.13 基线 24 项 + 0.2.1 追加 N-01 + 0.2.2 追加 N-02…N-09 + 0.2.3 追加 N-10、N-11 |
 
 ## 实施顺序
 

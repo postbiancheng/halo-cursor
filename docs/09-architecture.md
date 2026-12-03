@@ -12,18 +12,25 @@ src/lib.rs          方法表与入口，唯一与 ABI 对接的层
   ├── auth.rs       登录、令牌、账号规范化
   ├── models.rs     模型目录与解析
   ├── usage.rs      用量聚合
-  └── chat.rs       对话转发（最大的一块）
-        ├── stream.rs        纯逻辑状态层（无 I/O）
-        ├── proto.rs         Connect 帧与 protobuf 编解码
-        ├── proto_fields.rs  字段号常量
-        ├── codes.rs         错误码常量与分类
-        ├── diagnostics.rs   请求级诊断环
-        ├── errors.rs        错误分类、重试策略
-        ├── client.rs        HTTP 与 JWT 辅助
-        └── config.rs        设置项与默认值
+  └── chat.rs       流本体：打开上游、读帧、把事件推给调用方
+        ├── request.rs      请求翻译：messages → blobs、RunContext、模型参数
+        ├── tools.rs        工具通道：目录、调用、结果与 MCP 握手
+        ├── recovery.rs     恢复裁决：AttemptEnd 映射、错误文案、401 刷新条件
+        ├── resume.rs       续写去重：跨增量重复前缀的有界过滤
+        ├── stream.rs       纯逻辑状态层（无 I/O）
+        ├── proto.rs        Connect 帧与 protobuf 编解码
+        ├── proto_fields.rs 字段号常量
+        ├── protocol.rs     OpenAI 请求参数的支持边界
+        ├── codes.rs        错误码常量与分类
+        ├── diagnostics.rs  请求级诊断（SSE 注释 + 环形缓冲）
+        ├── errors.rs       错误分类、重试策略
+        ├── client.rs       HTTP 与 JWT 辅助
+        └── config.rs       设置项与默认值
 ```
 
-依赖方向严格单向：`stream.rs` 与 `proto.rs` 不引用 `chat.rs`，`codes.rs` 不引用任何业务模块。`stream.rs` 不触碰 `sdk`，因此可以在普通 `cargo test` 下全速运行——这是它存在的理由之一。
+依赖方向严格单向：`stream.rs` 与 `proto.rs` 不引用 `chat.rs`，`codes.rs` 不引用任何业务模块。`stream.rs` 与 `resume.rs` 不触碰 `sdk`，因此可以在普通 `cargo test` 下全速运行——这是它们存在的理由之一。
+
+`request.rs` / `tools.rs` / `recovery.rs` / `resume.rs` 是 0.2.3 按职责拆出来的（需求 8.1）：`chat.rs` 只保留「读上游、写调用方」这一件事，请求翻译、工具协议、恢复裁决、输出去重各自独立。拆分没有引入新抽象层，函数体是原样搬移，测试也没改。
 
 ## 二、一次对话转发的数据流
 
@@ -78,15 +85,20 @@ POST conversation(body)
 
 硬规则：**任何异常路径都不补发 `[DONE]`**。补发会让调用方以为流正常结束，从而把半截回复当成完整回复。
 
-## 五、续接的边界
+## 五、续接与恢复的边界
 
-续接是「把已输出内容放回上下文再发一次请求」，不是服务端断点恢复。因此：
+续接是「把已输出内容放回上下文再发一次请求」，不是服务端断点恢复，也**不是无损**：上游从中断处继续写，插件只能靠去重过滤器减少重复，无法保证语义接缝。因此：
 
 - 已有工具调用 → 不续接（重放会让上游再要一次已完成的结果）。
-- 只有推理没有正文 → 默认不续接（重放通常只会再推理一遍）。
+- 只有推理没有正文 → **续接**，把已产生的思考折回上下文后继续（0.2.3 起）。旧行为是冷重放，会把已付费、已展示的思考丢掉并从头再想，实测让需要 40 秒以上思考的任务必然失败。代价是多一次上游请求，已计入 `extraInputTokens`/`extraOutputTokens`。
+- 调用方什么都没收到（无正文、无推理、无工具）→ **冷重放**（`EndDecision::Restart`），不折叠上下文、不加续写提示、`continues` 不变，只受 attempt 预算约束。
+- 结构化请求（`response_format` 或 `text.format`）→ 不续接，切断即按 `cursor_partial_stream` 失败，不把 JSON 拼坏。
 - 续接前必须过 `body_allows`：先比 4 MiB 硬上限，再比「首次请求体 + 256 KiB」。
 - 回填只取增量（`pending()` / `pending_reasoning()`），不重发全文。
-- 默认 2 次、上限 5 次，防止多层重试放大。
+- 默认 2 次、上限 5 次。重放与续接**共用** attempt 预算（`max_continues + 1`，上限 8），所以一次客户端请求最多打几次上游只有一个数字；认证刷新与 Max Mode 切换是 attempt 内原地重试，各自最多一次，不计入该预算。
+- 恢复总预算 600 秒只做续接闸门，**绝不当下载超时**；预算耗尽后主循环不再发起新请求。
+
+续写去重在 `resume.rs`：窗口 400 字节、最少 8 字节且 3 个字符才认作重复、最长持有 1.5 秒；拿不准就原样放行（宁可重复也不删真实内容），删除的字节数经 `resumeDroppedBytes` 上报。
 
 ## 六、错误码（`src/codes.rs`）
 
@@ -109,7 +121,7 @@ const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTE
 1. **随调用方的流下发**（权威通道）：每次请求结束时把 `Record` 作为 SSE 注释 `: halo-cursor-diagnostics {json}` 写进响应流，成功与失败都写。真实客户端会忽略注释，测试与脚本可以解析，因此「这次请求用了几次上游请求、续接几次、为什么结束」对调用方可见。
 2. **session 环形缓冲**（同实例内可读）：容量 20、TTL 24 小时，通过 `admin.action: diagnostics.recent` 读回；`usage.query` 的快照在桩宿主里可用，在真实宿主里读不到（C-09），不作为证据来源。
 
-`Record` 字段：`request_id`、`model`、`attempts`（上游实际请求次数）、`continues`、`received_bytes`、`heartbeats`/`heartbeat_failures`、`tool_calls`、`token_refreshes`、`max_mode_switches`、`head_ms`/`first_text_ms`/`last_text_ms`（`output_ms` 派生）、`elapsed_ms`、`outcome`、`code`、`end_reason`、`head_sent`、`recovery_waits_ms`、`partial`。不含凭证、提示词、工具参数、回复正文。写失败被显式吞掉——这是全仓库唯一允许吞错的地方，因为诊断不能影响请求本身。
+`Record` 字段：`request_id`、`model`、`attempts`（上游实际请求次数）、`continues`、`replays`（冷重放次数）、`upstream_cuts`（上游真实中断次数）、`usage_missing`（没拿到用量的 attempt 数）、`received_bytes`、`heartbeats`/`heartbeat_failures`、`tool_calls`、`token_refreshes`、`max_mode_switches`、`resume_filter`/`resume_dropped_bytes`、`head_ms`/`first_text_ms`/`last_text_ms`（`output_ms` 派生）、`elapsed_ms`、`outcome`、`code`、`end_reason`、`head_sent`、`recovery_waits_ms`、`unsupported_params`、`extra_input_tokens`/`extra_output_tokens`、`attempt_details`（每次上游请求一行：结束原因、是否产出、耗时、token、是否被切断、是否有用量）、`partial`。不含凭证、提示词、工具参数、回复正文。写失败被显式吞掉——这是全仓库唯一允许吞错的地方，因为诊断不能影响请求本身。
 
 ## 九、修改指南
 
@@ -122,25 +134,22 @@ const _: () = assert!(MAX_FRAME_BYTES * 2 + MAX_BATCH_BYTES <= PER_INSTANCE_BYTE
 | 新增设置项 | `config.rs::schema` + 读取函数 | 默认值必须是最保守的那个 |
 | 新增 host 调用 | 先查 SDK 与 `wasm.json.requires` | 不要依赖未声明的能力 |
 
-## 十、0.2.2 结构复核
+## 十、0.2.3 结构复核（需求 8.1）
 
-按生产计划 §11，先量职责再决定是否拆分。当前 `src/` 共 7 300 行左右：
+0.2.2 的判断是「chat.rs 不宜拆」，因为请求转换、传输、帧处理、工具批共享同一份会话/尝试/批次状态。0.2.3 在核心行为修完后重新量了一遍，把其中**确实不共享可变状态**的四块搬了出去，函数体原样搬移、测试一条未改：
 
-| 文件 | 行数量级 | 职责 | 是否可独立拆分 |
-| --- | --- | --- | --- |
-| `src/chat.rs` | 1 630 | 转发状态机：请求体转换、上游请求编排、帧处理、工具批、续接决策落地 | 否：这四件事共享同一份会话/尝试/批次状态，拆开只能靠大量参数传递 |
-| `src/stream.rs` | 1 000 | 纯状态类型与结束判定（不碰 SDK） | 已独立 |
-| `src/usage.rs` | 870 | 用量查询与解析 | 已独立 |
-| `src/models.rs` | 720 | 模型目录与解析 | 已独立 |
-| `src/errors.rs` | 650 | 分类、错误信封、重试策略 | 已独立 |
-| `src/proto.rs` | 450 | Connect 帧与 protobuf 编解码 | 已独立 |
-| `src/auth.rs` | 390 | 认证与账号视图 | 已独立 |
-| `src/client.rs` | 310 | 上游 URL、头部、读取退避 | 已独立 |
-| `src/codes.rs` / `proto_fields.rs` / `diagnostics.rs` / `config.rs` / `lib.rs` | 260 / 150 / 285 / 160 / 180 | 错误码、字段号、诊断、设置、方法表 | 已独立 |
+| 文件 | 行数 | 职责 |
+| --- | --- | --- |
+| `src/chat.rs` | 1 197 | 流本体：打开上游、读帧、把事件推给调用方 |
+| `src/stream.rs` | 1 506 | 五个状态类型与结束判定（约 600 行单测） |
+| `src/resume.rs` | 479 | 续写去重与 15 个边界用例 |
+| `src/tools.rs` | 448 | 工具目录/调用/结果、MCP 握手、call id 可逆编码 |
+| `src/request.rs` | 372 | messages→blobs、RunContext、模型参数 |
+| `src/recovery.rs` | 182 | AttemptEnd 映射、错误文案、401 刷新条件 |
+| `src/protocol.rs` | 166 | OpenAI 请求参数的支持边界 |
+| 其余（usage 875 / errors 728 / models 717 / diagnostics 528 / proto 447 / auth 385 / client 309 / codes 269 / lib 191 / config 156 / proto_fields 149） | 4 754 | 与本轮拆分无关，保持独立 |
 
-本轮只做「清理」不做「为拆分而拆分」：
+不继续拆 `chat.rs` 的理由：`forward_inner` 与 `run_attempt` 共享同一份 `ConversationState`/`AttemptState`/`ToolCallState`/`RecoveryState`，再拆只能靠长参数表或把这些状态塞进一个大结构体，可读性收益为负。
 
-- 删除 `proto::Field.wire`（只写不读）与 `usage::OnDemand::{Disabled,Unavailable}` 里的 `used_dollars`（这两个状态下没有诚实的金额可报，改成类单元变体）。
-- 删除 `ToolCallState::ready()` 这个「调用只为副作用」的方法，改为不改状态的 `settled()`（N-03）。
-- 删除 `Timeouts.tool_count_wait_ms`、`client::agent_url`/`AGENT_FALLBACK` 等无读点代码（0.2.0/0.2.1 已清理）。
-- `chat.rs` 内部已按「请求转换 / 传输 / 帧处理 / 工具批 / 落地决策」分段并附注释；进一步拆文件需要先引入一个显式的 `Generation` 结构，属于下一轮的重构，不在本轮「不加功能、不冒险」的边界内。
+拆分时同步删除的重复与死代码：`ToolCallState::ready()`（N-03 的副作用方法）、`Timeouts.tool_count_wait_ms`（P0-11 删除静默兜底后无读点）、`proto::Field.wire`、`usage` 里两个状态变体的 `used_dollars`、`client::agent_url`/`AGENT_FALLBACK`（服务于一版未采用的原生双向流方案）。
+

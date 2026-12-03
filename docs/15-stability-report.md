@@ -135,3 +135,52 @@ HALO_CURSOR_STABILITY_SHORT=10 HALO_CURSOR_STABILITY_LONG=2 node scripts/stabili
   继续建议长任务调到 5——那是「在预算内多试一次」，不是「一定能完成」。
 - 本实验没有为提高成功率而增加恢复次数：成功率在 cap≥1 后就不再变化，
   增加次数只改变失败的时机与成本。
+## 十、上游请求预算与重试叠加（需求 4 的核查项）
+
+一次客户端请求最多能打出多少上游请求，是成本口径里最容易被忽略的数字：
+
+| 来源 | 上限 | 是否计入 attempt 预算 | 诊断字段 |
+| --- | --- | --- | --- |
+| 首个 attempt | 1 | 计入（`attempts` 从 1 起） | `attempts` |
+| 原请求冷重放（`Restart`） | `max_attempts - 1` | 计入，与续接共用 | `replays` |
+| 生成级续接（`Continue`） | `max_continues` | 计入，与重放共用 | `continues` |
+| 认证 401 刷新 | 1 | 不计入 | `tokenRefreshes` |
+| Max Mode 自动切换 | 1 | 不计入 | `maxModeSwitches` |
+| 合计 | `max_attempts + 2`，默认 3+2=5，配置上限 8+2=10 | | |
+
+### 10.1 重放与续接为什么共用 attempt 预算
+
+`max_attempts = min(max_continues + 1, 8)`。两者共用同一个 `recovery.attempts`，
+好处是「一次客户端请求最多打几次上游」只有一个数字可数。若各自独立，最坏情况
+是 8 次重放 + 5 次续接 = 13 次上游请求，恰好是需求 4.1 点名要防的重试放大。
+代价是慢推理回合把重放次数花掉后没有续接额度——实测这种情况本来就完不成任务
+（见 8.2），限制总请求数比让它多花 13 倍更可取。
+
+### 10.2 预算到期后不会再发起请求
+
+主循环开头守卫 `if recovery.attempts > 1 && recovery.budget_exhausted` 直接返回
+`cursor_partial_stream`；`can_restart` 与 `can_continue` 也都要求 `!budget_exhausted`。
+单测 `an_exhausted_budget_never_opens_another_request` 固定该行为。首个 attempt
+永远不会被预算拦住——调用方自己的请求不算恢复。
+
+### 10.3 认证刷新与 Max Mode 切换不计入 attempt 预算
+
+两者都是「同一个 attempt 内原地重试」，走 `continue` 之外的路径，因此不增加
+`attempts`。它们各自最多一次（`refreshed` 标志、`max_mode` 单调置真），所以最坏
+情况上游请求数是 `attempts + 2`。诊断里 `tokenRefreshes` / `maxModeSwitches` 单列，
+脚本据此与上游请求总数对账（`scripts/stability-test.mjs` 的 `extra requests` 行）。
+
+### 10.4 重放是否重复推理、重复计费
+
+`Restart` 只在「调用方什么都没收到」时发生（`silent_restart`：未写过正文、未发出
+工具调用、工具批无应答）。0.2.3 起「已发出推理」不再算「什么都没收到」，改为走
+续接并把已产生的思考折回上下文，因此不会再丢弃已经付过费、也已经展示给调用方的
+思考。仍在重放时丢弃的只有上游尚未完成、从未交付的计算；两次 attempt 的 token 都
+逐条记在 `attemptDetails`，并汇总进 `extraInputTokens` / `extraOutputTokens`，不隐藏。
+
+### 10.5 插件与宿主的重试不叠加
+
+宿主记录 `requests` 表里 provider='halo-cursor' 的 735 条请求，`attempts` 全为 1
+（`select attempts, count(*) ... group by attempts` → `1|735`），状态分布
+`200|720`、`502|8`、`408|6`、`0|1`。宿主没有对插件返回的错误二次重试，因此
+不存在「插件重试 × 宿主重试」的乘性放大。
