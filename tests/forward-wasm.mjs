@@ -1177,3 +1177,76 @@ test("a structured reply is never continued", () => {
   assert.match(run.output.error.message, /已续写 0 次/)
 })
 
+// v0.2.3 §1: the resume filter must deduplicate a repeat that arrives over
+// several deltas, not only one that fits in the first delta.
+const replyText = (run) =>
+  run.frames
+    .flatMap((frame) => frame.choices ?? [])
+    .map((choice) => (choice.delta && choice.delta.content) || "")
+    .join("")
+
+test("a repeat split across deltas is not streamed twice", () => {
+  const run = hostRun({
+    attempts: [
+      {
+        chunks: [content("the quick brown fox jumps over the lazy dog")],
+        readError: {message: "peer closed connection without sending TLS close_notify", status: 502},
+      },
+      {
+        chunks: [
+          content("the quick "),
+          content("brown fox "),
+          content("jumps over the lazy dog and then some new words"),
+          end(),
+        ],
+      },
+    ],
+  })
+  assert.equal(replyText(run), "the quick brown fox jumps over the lazy dog and then some new words")
+  assert.equal(run.diagnostics.continues, 1)
+  assert.equal(run.diagnostics.resumeFilter, true)
+})
+
+test("a repeat split across frames is not streamed twice", () => {
+  // The same repeat, but arriving in separate Connect frames rather than
+  // separate deltas: framing must not change the verdict.
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("alpha beta gamma delta epsilon")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("alpha beta "), content("gamma delta epsilon plus new"), end()]},
+    ],
+  })
+  assert.equal(replyText(run), "alpha beta gamma delta epsilon plus new")
+})
+
+test("a resumed reply that repeats nothing is emitted untouched", () => {
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("first half of the answer")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("a completely different continuation"), end()]},
+    ],
+  })
+  assert.equal(replyText(run), "first half of the answera completely different continuation")
+})
+
+test("a legitimate short repeat survives a resume", () => {
+  // "the " appears all over prose. Dropping it would delete real output, so a
+  // short match must never be treated as a restart.
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("and then the end of the sentence")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("the next part follows"), end()]},
+    ],
+  })
+  assert.equal(replyText(run), "and then the end of the sentencethe next part follows")
+})
+
+test("a Chinese repeat split across deltas is dropped on character boundaries", () => {
+  const run = hostRun({
+    attempts: [
+      {chunks: [content("这是已经输出过的中文内容")], readError: {message: "peer closed", status: 502}},
+      {chunks: [content("这是已经"), content("输出过的中文内容后面继续写"), end()]},
+    ],
+  })
+  assert.equal(replyText(run), "这是已经输出过的中文内容后面继续写")
+})

@@ -533,10 +533,9 @@ struct StreamOut<'a> {
     usage: UsageState,
     /// Hard ceiling on accumulated reply text (requirement 6).
     max_output_bytes: usize,
-    /// Tail of the text already emitted, held only between a continuation and
-    /// the first content delta of the resumed attempt, so a repeated prefix is
-    /// dropped instead of being sent twice.
-    resume_tail: Option<String>,
+    /// Bounded duplicate filter for a resumed generation (requirement 6.5).
+    /// Inactive for every normal request, so it costs nothing there.
+    resume: stream::ResumeFilter,
     /// A one-off note attached to the first frame (for example "this model is
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
@@ -557,13 +556,22 @@ impl StreamOut<'_> {
             self.emit(json!({"role":"assistant"}), Value::Null, None)?;
         }
         let mut visible = false;
+        let mut held = false;
         if let Some(text) = delta["content"].as_str() {
-            let text = self.trim_resume(text);
-            if text.len() != delta["content"].as_str().unwrap_or("").len() {
-                delta["content"] = json!(text);
+            let text = self.trim_resume(text, now);
+            if text.is_empty() {
+                // Either the delta carried no text at all, or the resume filter
+                // is still deciding. Either way there is nothing to emit, and an
+                // empty content frame would only add noise to the stream.
+                held = !delta["content"].as_str().unwrap_or("").is_empty();
+                delta["content"] = Value::Null;
+            } else {
+                if text.len() != delta["content"].as_str().unwrap_or("").len() {
+                    delta["content"] = json!(text);
+                }
+                self.conversation.text.push_str(&text);
+                visible = true;
             }
-            self.conversation.text.push_str(&text);
-            visible |= !text.is_empty();
         }
         if let Some(text) = delta["reasoning_content"].as_str() {
             self.conversation.reasoning.push_str(text);
@@ -575,6 +583,11 @@ impl StreamOut<'_> {
         }
         if delta.get("tool_calls").is_some() {
             self.conversation.tools_started = true;
+        }
+        // Nothing to say: every key this delta carried was filtered out while the
+        // duplicate filter is still deciding.
+        if held && delta["reasoning_content"].is_null() && delta.get("tool_calls").is_none() {
+            return Ok(());
         }
         // Requirement 6: one generation may not grow the reply buffer without
         // bound. The cap is far above any real answer, so only a runaway
@@ -593,17 +606,14 @@ impl StreamOut<'_> {
         self.emit(delta, Value::Null, None)
     }
 
-    /// Drops a repeated prefix at the start of the first non-empty content delta
-    /// after a continuation, then stops trimming for the rest of the attempt.
-    fn trim_resume(&mut self, text: &str) -> String {
-        if text.is_empty() {
-            return String::new();
-        }
-        let Some(tail) = self.resume_tail.take() else {
-            return text.to_string();
-        };
-        let drop = stream::trim_overlap(&tail, text);
-        text[drop..].to_string()
+    /// Feeds one content delta through the resume filter and returns the text
+    /// that may be emitted now.
+    ///
+    /// The filter holds bytes while it is still deciding, so this may return an
+    /// empty string even though the delta carried text: those bytes are not
+    /// lost, they are released by a later delta or by the hold deadline.
+    fn trim_resume(&mut self, text: &str, now: i64) -> String {
+        self.resume.push(text, now)
     }
 
     fn record_usage(&mut self, usage: Option<UsageState>) {
@@ -613,6 +623,14 @@ impl StreamOut<'_> {
     }
 
     fn finish(&mut self, tools: bool, usage: Option<UsageState>) -> Result<()> {
+        // The attempt is over, so any text the resume filter was still holding
+        // has to be released now: holding it past the end of the stream would
+        // drop real output. A qualifying repeat is still removed here.
+        let released = self.resume.flush();
+        if !released.is_empty() {
+            self.conversation.text.push_str(&released);
+            self.emit(json!({"content": released}), Value::Null, None)?;
+        }
         self.record_usage(usage);
         self.emit(
             json!({}),
@@ -771,7 +789,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         conversation: ConversationState::default(),
         usage: UsageState::default(),
         max_output_bytes: timeouts.max_output_bytes,
-        resume_tail: None,
+        resume: stream::ResumeFilter::inactive(),
         notice: model_note,
     };
     let mut context = RunContext::new(messages, &tools);
@@ -928,7 +946,12 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 // Requirement 6.5: the resumed generation can restart inside the
                 // sentence it was handed, so hold the tail of what was already
                 // emitted and drop the repeat before it reaches the caller.
-                out.resume_tail = Some(out.conversation.tail(stream::RESUME_OVERLAP_LIMIT));
+                out.resume = stream::ResumeFilter::after_continuation(
+                    out.conversation.tail(stream::RESUME_OVERLAP_LIMIT),
+                );
+                // Recorded so a script can tell a deduplicated resume from one that
+                // had nothing to deduplicate.
+                diag.resume_filter = out.resume.is_active();
                 recovery.continues += 1;
                 // Requirement 6.2: a bounded backoff between continuations. An
                 // upstream that just closed the connection is more likely to

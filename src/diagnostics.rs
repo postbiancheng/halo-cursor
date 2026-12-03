@@ -54,6 +54,8 @@ pub struct Record {
     pub max_mode_switches: u32,
     /// Total time spent deliberately waiting between continuations.
     pub recovery_waits_ms: i64,
+    /// Whether the resumed attempt ran with the duplicate filter armed.
+    pub resume_filter: bool,
     /// Time until the SSE head went out; `None` when the request never streamed.
     pub head_ms: Option<i64>,
     /// Time until the first visible text or reasoning delta.
@@ -116,6 +118,7 @@ impl Record {
             "tokenRefreshes": self.token_refreshes,
             "maxModeSwitches": self.max_mode_switches,
             "recoveryWaitsMs": self.recovery_waits_ms,
+            "resumeFilter": self.resume_filter,
             "headMs": self.head_ms,
             "firstTextMs": self.first_text_ms,
             "lastTextMs": self.last_text_ms,
@@ -142,6 +145,7 @@ impl Record {
             token_refreshes: value["tokenRefreshes"].as_u64().unwrap_or(0) as u32,
             max_mode_switches: value["maxModeSwitches"].as_u64().unwrap_or(0) as u32,
             recovery_waits_ms: value["recoveryWaitsMs"].as_i64().unwrap_or(0),
+            resume_filter: value["resumeFilter"].as_bool().unwrap_or(false),
             head_ms: value["headMs"].as_i64(),
             first_text_ms: value["firstTextMs"].as_i64(),
             last_text_ms: value["lastTextMs"].as_i64(),
@@ -246,6 +250,7 @@ mod tests {
             token_refreshes: 1,
             max_mode_switches: 1,
             recovery_waits_ms: 750,
+            resume_filter: true,
             head_ms: Some(120),
             first_text_ms: Some(900),
             last_text_ms: Some(4100),
