@@ -6,16 +6,20 @@
  * same tasks and pick the default from measured correctness, success rate,
  * latency and real consumption - not from "more retries looks better".
  *
- * Each rung runs the same task set. A task counts as *correct* only when the
- * content passes its own check (numbering is consecutive, the program parses,
- * the markers both arrived). A task that ends with HTTP 200 but a partial body is
- * a failed task, never a success.
+ * Each rung runs the same task set, repeated REPEATS times. A task counts as
+ * *correct* only when the content proves it finished: the closing marker arrived,
+ * the numbering reached its last line, the program parses. A task that ends with
+ * HTTP 200 but a truncated body is a failed task, never a success - a length floor
+ * alone cannot tell "the model wrote 2600 characters" from "the stream was cut at
+ * 30 s after 2600 characters", and the first version of this script was fooled by
+ * exactly that.
  *
  * Settings are written through the host's provider-settings API and read back, so
  * the run proves the rung it measured instead of trusting that the PATCH applied.
  *
  *   HALO_CURSOR_MATRIX_LADDER=0,1,2,3,5   continuations per rung
  *   HALO_CURSOR_MATRIX_TASKS=4            tasks per rung (of the fixed set)
+ *   HALO_CURSOR_MATRIX_REPEATS=3          runs per task per rung
  *   HALO_CURSOR_MATRIX_MODEL=cursor/auto
  *
  * Usage:
@@ -37,6 +41,7 @@ const LADDER = String(process.env.HALO_CURSOR_MATRIX_LADDER || "0,1,2,3,5")
   .map((value) => Number(value.trim()))
   .filter((value) => Number.isFinite(value) && value >= 0)
 const TASK_LIMIT = Number(process.env.HALO_CURSOR_MATRIX_TASKS || 4)
+const REPEATS = Math.max(1, Number(process.env.HALO_CURSOR_MATRIX_REPEATS || 3))
 const TIMEOUT_MS = Number(process.env.HALO_CURSOR_MATRIX_TIMEOUT_MS || 600000)
 const CLIENT_UA = "cursor-agent/2026.09.26 (Halo-Cursor-matrix; darwin)"
 const DIAG_PREFIX = ": halo-cursor-diagnostics "
@@ -120,11 +125,18 @@ const TASKS = [
   {
     name: "article",
     prompt:
-      "写一篇不少于 1200 字的中文说明，主题是 HTTP 流式传输的缓冲区管理。直接输出正文，不要先规划字数，不要标题。",
+      "写一篇不少于 1200 字的中文说明，主题是 HTTP 流式传输的缓冲区管理。第一行只写 BEGIN-BODY，最后一行只写 END-BODY。直接输出正文，不要先规划字数，不要标题。",
     check: (text) => {
-      const length = [...text].length
-      if (length < 800) return { ok: false, detail: length + " chars, wanted at least 800" }
-      return { ok: true, detail: length + " chars" }
+      // A length floor cannot separate "wrote 2600 characters" from "was cut at
+      // 30 s after 2600 characters", so the closing marker is the real proof.
+      const start = text.indexOf("BEGIN-BODY")
+      const end = text.indexOf("END-BODY")
+      if (start < 0) return { ok: false, detail: "no BEGIN-BODY marker" }
+      if (end < 0) return { ok: false, detail: "no END-BODY marker (truncated body)" }
+      const body = text.slice(start + "BEGIN-BODY".length, end).trim()
+      const length = [...body].length
+      if (length < 800) return { ok: false, detail: length + " chars between markers, wanted at least 800" }
+      return { ok: true, detail: length + " chars between markers" }
     },
   },
   {
@@ -139,6 +151,8 @@ const TASKS = [
       } catch (err) {
         return { ok: false, detail: "does not parse: " + err.message }
       }
+      if (!/sumPrimes/.test(fence[1])) return { ok: false, detail: "no sumPrimes in the block" }
+      if (!/module\.exports/.test(fence[1])) return { ok: false, detail: "no module.exports in the block" }
       return { ok: true, detail: fence[1].split("\n").length + " lines parse" }
     },
   },
@@ -154,7 +168,9 @@ const TASKS = [
         numbers.push(Number(match[1]))
         match = pattern.exec(text)
       }
-      if (numbers.length < 10) return { ok: false, detail: numbers.length + " numbered lines" }
+      // Stopping at line 20 with consecutive numbering is a truncated reply, not
+      // a short one: the task asked for 1..40, so the last line is the proof.
+      if (numbers.length < 40) return { ok: false, detail: numbers.length + " of 40 numbered lines (truncated)" }
       for (let index = 0; index < numbers.length; index += 1) {
         if (numbers[index] !== index + 1) {
           return { ok: false, detail: "expected " + (index + 1) + " at line " + (index + 1) + ", got " + numbers[index] }
@@ -378,6 +394,11 @@ function summarise(rows) {
     extraOutputTokens: rows.reduce((sum, row) => sum + row.extraOutputTokens, 0),
     cooldownWaits: rows.reduce((sum, row) => sum + row.cooldownWaits, 0),
     cooldownMs: rows.reduce((sum, row) => sum + row.cooldownMs, 0),
+    // A reply cut at the upstream connection lifetime is a transport event, not
+    // a model choice. Counting them separately keeps "the model stopped" apart
+    // from "the connection died mid-sentence".
+    cutRows: rows.filter((row) => row.partial || row.endReason === "transport_cut").length,
+    boundaryRows: rows.filter((row) => row.ms >= 29_000 && row.ms <= 31_000).length,
   }
 }
 
@@ -390,25 +411,45 @@ async function runRung(continues, tasks) {
   console.log("=== maxStreamContinues = " + applied + " (verified by read-back) ===")
   const rows = []
   for (const taskDef of tasks) {
-    const result = await task(taskDef)
-    rows.push(result)
-    const state = result.correct ? "PASS" : "FAIL"
-    console.log(
-      "  " + pad(state, 5) + pad(taskDef.name, 10) +
-      "chars=" + num(result.chars, 6) +
-      " attempts=" + num(result.attempts, 2) +
-      " continues=" + num(result.continues, 2) +
-      " replays=" + num(result.replays, 2) +
-      " cuts=" + num(result.upstreamCuts, 2) +
-      " ms=" + num(result.ms, 7) +
-      "  " + result.detail,
-    )
-    if (!result.correct && result.error) console.log("        error: " + String(result.error).slice(0, 180))
-    // A short gap keeps the host from putting this provider into a routing
-    // cooldown, which would turn a measurement into a wait.
-    await sleep(1200)
+    for (let repeat = 0; repeat < REPEATS; repeat += 1) {
+      const result = await task(taskDef)
+      result.task = taskDef.name
+      rows.push(result)
+      const state = result.correct ? "PASS" : "FAIL"
+      console.log(
+        "  " + pad(state, 5) + pad(taskDef.name, 10) + "run " + (repeat + 1) + "/" + REPEATS +
+        " chars=" + num(result.chars, 6) +
+        " attempts=" + num(result.attempts, 2) +
+        " continues=" + num(result.continues, 2) +
+        " replays=" + num(result.replays, 2) +
+        " cuts=" + num(result.upstreamCuts, 2) +
+        " ms=" + num(result.ms, 7) +
+        " end=" + pad(result.endReason || "-", 14) +
+        " " + result.detail,
+      )
+      if (!result.correct && result.error) console.log("        error: " + String(result.error).slice(0, 180))
+      // A short gap keeps the host from putting this provider into a routing
+      // cooldown, which would turn a measurement into a wait.
+      await sleep(1200)
+    }
   }
-  return { continues: applied, rows, summary: summarise(rows) }
+  return { continues: applied, rows, summary: summarise(rows), tasks: perTask(rows, tasks) }
+}
+
+/**
+ * Per-task reliability.
+ *
+ * A rung is only *reliable* for a task when every repeat of that task passed.
+ * Reporting 2/3 as "correct" would hide exactly the failure this comparison is
+ * looking for: a reply that sometimes reaches its closing marker and sometimes
+ * gets cut at the 30 s connection lifetime.
+ */
+function perTask(rows, tasks) {
+  return tasks.map((taskDef) => {
+    const own = rows.filter((row) => row.task === taskDef.name)
+    const passed = own.filter((row) => row.correct).length
+    return { name: taskDef.name, passed, total: own.length, reliable: passed === own.length && own.length > 0 }
+  })
 }
 
 async function main() {
@@ -443,30 +484,46 @@ async function main() {
   console.log("")
   console.log("=== comparison ===")
   console.log(
-    pad("continues", 10) + pad("correct", 9) + pad("firstTry", 10) +
-    pad("ttftP50", 9) + pad("msP50", 9) + pad("attempts", 10) +
-    pad("continues", 11) + pad("cuts", 6) + pad("extraIn", 9) + pad("extraOut", 10),
+    pad("cap", 5) + pad("correct", 10) + pad("reliable", 10) + pad("cut", 6) +
+    pad("ttftP50", 9) + pad("msP50", 8) + pad("upstream", 10) +
+    pad("cont", 6) + pad("extraIn", 9) + pad("extraOut", 10),
   )
   for (const rung of rungs) {
     const s = rung.summary
+    const reliable = rung.tasks.filter((item) => item.reliable).length
     console.log(
-      pad(rung.continues, 10) +
-      pad(s.correct + "/" + s.total, 9) +
-      pad(s.firstTry + "/" + s.total, 10) +
+      pad(rung.continues, 5) +
+      pad(s.correct + "/" + s.total, 10) +
+      pad(reliable + "/" + rung.tasks.length, 10) +
+      pad(s.cutRows, 6) +
       pad(s.ttftP50 === null ? "-" : s.ttftP50, 9) +
-      pad(s.msP50, 9) +
+      pad(s.msP50, 8) +
       pad(s.attempts, 10) +
-      pad(s.continues, 11) +
-      pad(s.cuts, 6) +
+      pad(s.continues, 6) +
       pad(s.extraInputTokens, 9) +
       pad(s.extraOutputTokens, 10),
+    )
+  }
+  console.log("")
+  console.log("  reliable = every repeat of that task passed (a task that passes once")
+  console.log("             and is cut once is not reliable)")
+  for (const rung of rungs) {
+    const unstable = rung.tasks.filter((item) => !item.reliable)
+    if (!unstable.length) continue
+    console.log(
+      "  cap " + rung.continues + " unstable: " +
+      unstable.map((item) => item.name + " " + item.passed + "/" + item.total).join(", "),
     )
   }
 
   // The recommendation is deliberately not "the rung with the highest success
   // rate": a higher cap only pays for itself when it converts a *failed* task into
   // a correct one, and it always costs extra upstream requests and tokens.
+  const reliability = (rung) => rung.tasks.filter((item) => item.reliable).length
   const best = [...rungs].sort((a, b) => {
+    // A task that only sometimes finishes is not a working default, so per-task
+    // reliability outranks the raw pass count.
+    if (reliability(b) !== reliability(a)) return reliability(b) - reliability(a)
     if (b.summary.correct !== a.summary.correct) return b.summary.correct - a.summary.correct
     if (a.summary.attempts !== b.summary.attempts) return a.summary.attempts - b.summary.attempts
     return a.summary.extraOutputTokens - b.summary.extraOutputTokens
@@ -474,10 +531,18 @@ async function main() {
   if (best) {
     console.log("")
     console.log(
-      "most correct for the fewest upstream requests: maxStreamContinues=" + best.continues +
-      " (" + best.summary.correct + "/" + best.summary.total + " correct, " +
+      "best default by reliability, then correctness, then upstream cost: maxStreamContinues=" +
+      best.continues + " (" + reliability(best) + "/" + best.tasks.length + " tasks reliable, " +
+      best.summary.correct + "/" + best.summary.total + " runs correct, " +
       best.summary.attempts + " upstream requests, " + best.summary.continues + " continuations)",
     )
+    const perfect = rungs.filter((rung) => reliability(rung) === rung.tasks.length)
+    if (!perfect.length) {
+      console.log("")
+      console.log("NOTE: no rung made every task reliable. The upstream connection")
+      console.log("      lifetime (~30 s) bounds each attempt, so a task that needs more")
+      console.log("      than the cap allows cannot be completed at any setting tested.")
+    }
   }
 
   if (failed) process.exit(1)
