@@ -27,7 +27,10 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 - 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用只认 Cursor 声明的批次计数收尾，绝不靠静默时间推断；调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
 - 支持 gzip Connect 帧和分片交付。请求正文限制为 4 MiB，图片等非文本内容返回请求错误。`tool_choice: none` 禁用本轮工具。`max_tokens`、`temperature`、`parallel_tool_calls`、指定工具及强制工具调用目前没有 Cursor 参数映射。
 - RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。六类期限彼此独立：建连 15 秒、首包 60 秒（每次上游请求独立计时，续写后重新开始）、流空闲 90 秒、心跳间隔 5 秒、工具计数等待 30 秒、BidiAppend 60 秒。插件每次重新获得执行机会时，最多每 5 秒尝试发送一次 BidiAppend 空心跳，心跳失败独立记账、连续失败超过阈值才判流死，不再等同于业务失败；RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。若一次宿主 `response.read()` 持续阻塞，插件代码无法并发发心跳，因此此调整是保活尝试，不保证覆盖所有断流场景。
-- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 2，上限 5，0 表示不续写）控制。这是将已输出文本放回上下文后的生成级续接，并非服务端断点恢复，模型可能重复或改写后续内容。客户端仍看到同一条流，各段已报告 token 用量合并返回。
+- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 2，上限 5，0 表示不续写）控制。这是将已输出文本（与已发出的推理）放回上下文后的生成级续接，**并非服务端断点恢复，也不是无损续传**：
+模型可能重复或改写后续内容，插件只能做有界的跨增量去重（400 字节窗口、匹配长度至少 8 字节且 3 字符、持有最长 1.5 秒，
+宁可多输出也不删真实内容）。客户端仍看到同一条流，各段已报告 token 用量合并返回；
+诊断注释 `: halo-cursor-diagnostics {json}` 里的 `attempts`/`continues`/`replays`/`upstreamCuts`/`resumeDroppedBytes` 可以核对每次上游请求。
 - API Key 在到期前可自动兑换新令牌。浏览器登录到期后需要重新授权。
 
 ## 文档
@@ -92,7 +95,7 @@ node scripts/stability-test.mjs      # 长期稳定性：规模可配置并有�
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.2.2.zip"
+zip_path = "dist/agent2api-wasm-halo-cursor-0.2.3.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -109,12 +112,13 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.2.2
-git push origin v0.2.2
+git tag v0.2.3
+git push origin v0.2.3
 ```
 
 ## 版本摘要
 
+- **0.2.3**：输出正确性、请求成本与模型兼容。修掉两个 P0：GPT 系列的工具结果回传（上游工具 id 含换行，旧实现把换行改成 `__`，回传后上游匹配不到结果）与纯推理回合被冷重放（思考超过 30 秒的请求必然失败且重复计费）；续接去重改为跨增量的有界过滤；诊断补到 attempt 级并修正「把最终失败数当断流数」的口径；OpenAI 参数逐项声明支持边界；`chat.rs` 按职责拆出 `request.rs`/`tools.rs`/`recovery.rs`/`resume.rs`。真实验证：输出完整性 6/6、多模型矩阵 74/74、工具调用 11/0/1、OpenCode 任务 10/10、稳定性 31/32，续接上限阶梯证明默认值 2 是第一个可靠档位。共 113 单测 / 81 集成。
 - **0.2.2**：生产稳定性完善。复核 25 项整改并修掉 8 个新缺陷（4 个 P0）：宿主错误分类枚举越界、工具批状态被重置、零产出断流直接失败（改为重放同一请求）、MCP 握手被计为被拒工具调用；另有续接预算死配置、诊断在真实宿主不可读（改为随调用方流下发）、结构化输出被续接、续接正文重复。资源上限统一为 `cursor_plugin_resource_limit`，故意中止不再被改写成 `cursor_partial_stream`。新增真实工具调用（12 用例）、OpenCode 客户端任务（10 项）、1/2/4/8 并发、可配置规模长期稳定性四个脚本，冒烟拆成原生/续接两段。新增 83 个单测与 64 个 WASM 集成测试。
 - **0.2.1**：修复宿主契约违例——`classify` 的 `upstream_code` 此前输出 gRPC 状态**名字**（空串时触发宿主 `invalid type: string "", expected i64`，整条分类被丢弃、真实错误被覆盖并重试 3 次），现改为数字码或 `null` 并透传 `reset_at`；启用单次生成 10 分钟时间预算，仅作续接闸门、绝不当下载超时；打包脚本改为可复现 zip。新增 62 个单测与 45 个 WASM 集成测试。
 - **0.2.0**：稳定性整改版，不加功能。流式状态拆为五类类型化状态（会话/单次尝试/续接/工具调用/用量），首包超时改为每次上游请求独立计时，心跳失败独立记账不再等同业务失败；六类期限彼此独立，结束原因收敛为 11 种枚举经单一决策函数判定，不再用补发 `[DONE]` 掩盖异常；续接上限默认 32→2、上限 5，续接前校验请求体大小并按增量回填上下文；工具批只认声明计数、参数解析失败不再回退 `{}`、工具 ID 确定性生成；proto 字段号集中管理，单实例内存上界经编译期断言；错误码收敛为 13 类 21 个常量；模型不再静默替换（未知模型原样转发并附 `notice`），Max Mode 与 Grok Bot 用量查询改为显式设置（默认关闭），JWT 过期判断降级为提示并以 401 为权威；用量查询区分「未查询」「查询失败」「额度耗尽」；新增请求级诊断环 `admin.action: diagnostics.recent`；新增 59 个单测与 44 个 WASM 集成测试。

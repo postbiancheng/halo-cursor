@@ -23,8 +23,9 @@
 | C-09 | 宿主 session 存储不跨 dispatch 共享 | 插件写进 session 的诊断环，另一次调用（如 `usage.query`）读不到 | 诊断改为随调用方自己的流下发（C-02 的 SSE 注释）；`usage.query` 里的快照只在同实例场景有意义 | 实测：6 次真实对话后 8 次 `usage.query` 恒为 `clientRequests=0` |
 | C-10 | `memory_mib` / `concurrency` 无契约文档 | 无法据此推导单实例真实上限 | 只把 `memory_mib` 当声明预算，不除以并发；插件用自身缓冲上限 + 实测线性内存自证（`docs/16`） | SDK checkout 中除 manifest 外无 `memory_mib` 说明 |
 | C-11 | Cursor 上游每条连接寿命约 30 s | 单条流无法承载长时间生成；4500 字任务在续接上限 0/1/2/3/5 下**都完不成** | 生成级续接作为一等机制（预算 0–5、有界退避、去重裁剪、计费可见）；原生单连接长流在冒烟里如实标为 UNMET；长任务的 `cursor_partial_stream` 消息建议调高上限 | 13 个切断样本全部落在 28.5–29.6 s、空闲 0–49 ms；`docs/15` 第 8 节阶梯实验 |
-| C-12 | 宿主 `accounts` 表的凭据是加密存储（`data` 列 28 KB、非 JSON） | 无法取出 access token 直连 `api2.cursor.sh` 做旁路对照，也无法在插件外复现原生连接寿命 | 只用插件自己的请求做对照实验（`docs/15` 第 9 节按 `clientVersion` 分组），结论限定在插件可控范围 | 不解密宿主凭据是正确边界，未尝试绕过 |
-| C-13 | 官方 `cursor-agent` 的非交互认证不可用（`-p` 与 `--list-models` 都报 `Authentication required`），桌面端 Cursor 也无脚本接口 | 无法用官方客户端做同网络环境的长流对照组 | 改用同一宿主、同一账号、只改 `x-cursor-client-version` 的组内对照；跨 provider 的宿主 `requests` 记录证明宿主 HTTP 通道不限长（halo-cursor 最长 860 748 ms、raccoon 304 528 ms） | `docs/15` 第 9 节 |
+| C-12 | 宿主 `accounts` 表的凭据是加密存储（`data` 列 28 KB、非 JSON） | 无法取出 access token 直连 `api2.cursor.sh` 做旁路对照，也无法在插件外复现原生连接寿命 | 只用插件自己的请求做对照实验（`docs/11` 第 4.7 节按 `clientVersion` 分组，三个版本都在 30.07–30.12 秒被切断），结论限定在插件可控范围 | 不解密宿主凭据是正确边界，未尝试绕过 |
+| C-13 | 官方 `cursor-agent` 的非交互认证不可用（`-p` 与 `--list-models` 都报 `Authentication required`），桌面端 Cursor 也无脚本接口 | 无法用官方客户端做同网络环境的长流对照组 | 改用同一宿主、同一账号、只改 `x-cursor-client-version` 的组内对照；跨 provider 的宿主 `requests` 记录证明宿主 HTTP 通道不限长（halo-cursor 最长 860 748 ms、raccoon 304 528 ms） | `docs/11` 第 4.7 节 |
+| C-14 | 续接那一次的上行 append 可能新建 TLS 连接且握手失败（实测 `tls handshake eof`） | append 是否送达无法确认，重放有重复计费风险 | 视为模糊失败，不重放，如实返回 `partial`；32 次稳定性运行里出现 1 次，续接修复率 88% | 宿主 row 10249（2026-12-03 11:37:52）；`tests/forward-wasm.mjs` 的 `an ambiguous initial append is not replayed` 固定该语义；是否改为「新建连接有界重试一次」属策略取舍，本轮不做 |
 
 ## B. 有意的行为取舍（修了，但代价明确）
 
@@ -62,7 +63,7 @@
 | 4「工具调用后与仅推理后默认禁止续接」 | 工具调用后仍禁止续接；仅推理后**改为续接**（0.2.3） | **有意偏差**：冷重放会丢弃已付费且已展示的思考，使慢推理任务结构性必败；代价（多一次上游请求）已计入 `extraInputTokens`/`extraOutputTokens` |
 
 
-## G. 0.2.2 新增修复（0.2.1 之后发现，详见 docs/14 与本文件 F 节格式）
+## G. 0.2.2 与 0.2.3 新增修复（0.2.1 之后发现，详见 docs/archive/14-production-review.md 与本文件 F 节格式）
 
 | 项 | 问题 | 修法 | 验证 |
 | --- | --- | --- | --- |

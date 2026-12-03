@@ -270,3 +270,34 @@ SMOKE PASS
 - Release https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.2 ：非 draft、非 prerelease，创建于 `2026-12-02T12:43:46Z`。
 - 资产：`agent2api-wasm-halo-cursor-0.2.2.zip` 225 762 B（sha256 `9cf6a8accfb788e92bd71bac3077ccc79f5a244df9058be668a6144d6d55b4e0`，`shasum -c` 通过、`unzip -tq` 无错）、`.zip.sha256` 103 B、`.zip.build-info` 144 B（`git_commit=8958ac10f5ac753c8214b1b4d87cdf09f35daa59`、`worktree=clean`、`wasm_sha256=aceb52e8911a18a1b1b940ad344e212988763bbfb14f3496b241db5dd04334d3`）。
 - 把**下载的 Release 包**装进本机宿主（HTTP 200）后冒烟：原生 20 s 目标在 24.7 s 被上游切断（`transport_cut`，插件 attempts=1、continues=0、宿主 attempts=1），续接段由 2 次续接修复到 `end_frame`（5 612 字符、attempts=3）。脚本因此以退出码 3 报告「原生单连接长流未验证」，其余检查全部通过——这与 `docs/11` 第五节记录的第三方 30 秒连接寿命一致，不是该产物的缺陷。
+
+## 0.2.3 实测记录（2026-12-03 10:20–11:52）
+
+本轮所有数字都来自真实宿主、真实账号、`cursor/auto`（除多模型矩阵与推理强度用例）发出的真实请求。
+
+| 套件 | 规模 | 结果 |
+| --- | --- | --- |
+| `scripts/output-integrity.mjs` | 6 个结构校验用例 | **6/6**，其中 Markdown 用例用了 2 次续接仍通过 |
+| `scripts/recovery-matrix.mjs` 短任务 | 5 档 × 4 任务 × 3 次 = 60 次 | cap 0：11/12（article 3 次里 1 次不可恢复）；cap 1/2/3/5：12/12 |
+| `scripts/recovery-matrix.mjs` 长文（4 500 字） | 5 档 × 2 次 | 0/2 全档失败：上游 30 秒寿命内无法产出该长度 |
+| `scripts/recovery-matrix.mjs` 中长文（2 600 字） | 4 档 × 3 次 = 12 次 | cap 0/1 各 0/3；**cap 2 3/3**；cap 3 3/3 但多消耗 |
+| `scripts/model-matrix.mjs` | 7 批、17 个模型/配置 | 74/74 通过（含 GPT 家族、Claude、Gemini、Grok、GLM、Kimi、推理强度、Max Mode） |
+| `scripts/tool-call-test.mjs` | 12 用例 | 11 通过 / 0 失败 / 1 跳过 |
+| `scripts/client-check.sh`（OpenCode v2.1.4） | 10 个编程任务 | **10/10** |
+| `scripts/stability-test.mjs` | 20 短 + 4 并发 + 8 长 = 32 次 | 31/32（96.9%），断流 9 次、续接修复 88% |
+| `scripts/version-probe.mjs` | 3 个 `x-cursor-client-version` × 2 次 | 全部在 30.07–30.12 秒被切断 |
+| 慢推理探针 | 1 次（`claude-opus-5-5` + `reasoning_effort=max`） | 答案正确，`attempts=1`、无切断 |
+| `./scripts/smoke-local.sh` | 原生 40 秒 + 续接 1 段 | 原生如实报 UNMET（30.0 秒被切断）；续接段 `attempts=3/continues=2` 修复到 `end_frame` |
+
+### 关键结论（与 0.2.2 的差别）
+
+1. **默认续接上限 2 现在有数据依据**：2 600 字任务在 cap 0/1 上三次全部失败、在 cap 2 上三次全部完成，
+   cap 3 同样完成但上游请求从 7 次涨到 9 次、端到端 p50 从 60.2 秒涨到 77.0 秒。
+2. **跨增量重复已被真正拦住**：去重过滤器在有界窗口内跨 delta 匹配，`resumeDroppedBytes` 上报实际删除字节，
+   集成测试断言「合法短重复不被删」「超过窗口的内容宁可多输出」。
+3. **断流统计口径修正**：同一规模下 0.2.2 报「切断 2 次」，0.2.3 按 attempt 报「切断 9 次」——被续接修好的切断此前从未被计入。
+4. **GPT 家族的工具结果回传修好了**：N-10 之前上游工具 id 里的换行被替换成 `__`，回传后上游匹配不到结果；
+   修复后 gpt-5.1/5.4/5.5/5.6-sol 的多轮工具任务全部通过。
+5. **原生长流问题定性完成**：三个 `clientVersion` 都在 30 秒左右被切断，说明寿命与插件声明版本无关；
+   官方客户端对照因非交互认证不可用、宿主凭据加密而无法进行（C-12、C-13），已如实记录。
+

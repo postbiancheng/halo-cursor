@@ -16,6 +16,9 @@
 | 续接触发 | 20 / 140（全部在长请求） |
 | 续接修复成功 | 18 / 20（90%） |
 
+> 口径提示：本表的「切断 2」是 0.2.2 脚本按「最终以 transport_cut 结束的请求数」统计的，
+> 不是上游实际切断次数。0.2.3 起诊断按 attempt 记 `upstreamCuts`，见第十一节。
+
 ## 二、分阶段
 
 | 阶段 | n | 任务成功率 | TTFT p50 | TTFT p95 | 端到端 p50 | 端到端 p95 | 上游请求数 | 切断 | 续接 | 修复率 |
@@ -127,10 +130,32 @@ HALO_CURSOR_STABILITY_SHORT=10 HALO_CURSOR_STABILITY_LONG=2 node scripts/stabili
    cap=2 是 2 586 与 4 399），所以单次样本比较档位没有意义，这也是本实验要求
    每档重复 3 次的原因。
 
-### 8.3 默认值结论
+### 8.3 中等长文阶梯（2 600 字，能真正区分 1 与 2）
 
-- 默认值保持 2：短任务上 cap≥1 已经可靠，2 与 3、5 在短任务上没有可测差别；
-  长任务在任何档位都完不成，抬高默认值只会增加消耗。
+`longarticle` 在每一档都失败，只证明了「再接也接不完」，无法用来选默认值。
+为此新增 `midarticle` 任务（正文下限 2 200 字符：一次连接写不完、两次连接可以
+写完的长度），每档重复 3 次：
+
+| cap | 正确 | 可靠 | 切断 | TTFT p50 | 端到端 p50 | 上游请求 | 续接 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0/3 | 0/1 | 3 | 7 598 ms | 30 182 ms | 3 | 0 |
+| 1 | 0/3 | 0/1 | 3 | 8 221 ms | 60 331 ms | 6 | 3 |
+| 2 | 3/3 | 1/1 | 0 | 7 231 ms | 60 205 ms | 7 | 4 |
+| 3 | 3/3 | 1/1 | 0 | 6 976 ms | 76 991 ms | 9 | 6 |
+
+cap=0 的三次都在 30 秒处被切断（正文 2 367–2 674 字符，没有 END-BODY）；
+cap=1 拿满两次连接仍只有 4 247–4 534 字符且没有收尾标记；cap=2 三次全部写完
+（标记间 4 134–5 698 字符）；cap=3 同样三次写完，但上游请求 9 次、端到端 p50
+从 60.2 秒涨到 77.0 秒。
+
+结论：**cap=2 是第一个让这类任务可靠的档位，也是可靠档位里最便宜的**。这是
+默认值保持 2 的数据依据——此前只有「需求 4.2 建议 2」这一条理由。
+
+### 8.4 默认值结论
+
+- 默认值保持 2，有三条数据支撑：短任务上 cap≥1 全部可靠（8.1）；2 600 字任务
+  上 cap 0/1 结构性失败、cap=2 三次全部完成、cap=3 只多消耗（8.3）；4 500 字任务
+  在 0–5 任何档位都完不成（8.2），抬高上限不能改变这一点。
 - 需求 4.2 指定的上限 5 保留为用户可选项，`cursor_partial_stream` 的错误消息
   继续建议长任务调到 5——那是「在预算内多试一次」，不是「一定能完成」。
 - 本实验没有为提高成功率而增加恢复次数：成功率在 cap≥1 后就不再变化，
@@ -184,3 +209,44 @@ HALO_CURSOR_STABILITY_SHORT=10 HALO_CURSOR_STABILITY_LONG=2 node scripts/stabili
 （`select attempts, count(*) ... group by attempts` → `1|735`），状态分布
 `200|720`、`502|8`、`408|6`、`0|1`。宿主没有对插件返回的错误二次重试，因此
 不存在「插件重试 × 宿主重试」的乘性放大。
+
+## 十一、0.2.3 复核运行（32 个请求，断流口径已修）
+
+复跑命令：`HALO_CURSOR_STABILITY_SHORT=20 HALO_CURSOR_STABILITY_LONG=8 node scripts/stability-test.mjs`
+（2026-12-03 11:35–11:42，真实宿主 + 真实账号 + `cursor/auto`，默认 `maxStreamContinues=2`）。
+
+| 阶段 | n | 任务成功率 | TTFT p50 | TTFT p95 | 端到端 p50 | 端到端 p95 | 上游请求 | 切断 | 续接 | 修复率 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| short | 20 | 100.0% | 2 130 ms | 2 793 ms | 3 699 ms | 4 815 ms | 20 | 0 | 0 | — |
+| burst | 4 | 100.0% | 5 526 ms | 5 934 ms | 6 795 ms | 7 324 ms | 4 | 0 | 0 | — |
+| long | 8 | 87.5% | 6 838 ms | 8 885 ms | 55 331 ms | 68 938 ms | 17 | 9 | 8 | 88% |
+| **合计** | 32 | **96.9%** | 2 369 ms | 7 922 ms | — | — | 41 | **9** | 8 | 88% |
+
+脚本同轮输出的成本口径：
+
+- `requests     : client=32 upstream=41 (1.28 upstream per client request)`——
+  客户端请求数不是额度消费上限，脚本已把它和上游请求数分开报。
+- `extra tokens : input=21 303 output=12 588`（花在恢复上，不是花在答案上）；
+  `usage missing: 10 attempt(s) without upstream token counts`。
+- `account quota: -0.012（Cursor Models -0.012pp，Other Models 0pp）`：宿主缓存快照，
+  且上游窗口按整百分点跳，小规模运行合法地几乎看不到变化；快照缺失时脚本报「缺失」
+  而不会记成 0。
+- `credential refreshes=0 max-mode switches=0`：本轮没有额外请求来自这两个分支。
+- `resource: 0 limit hits`：32 次里没有触发任何插件资源上限。
+
+### 11.1 唯一一次失败：BidiAppend 建连时 TLS 握手失败
+
+`long 5/8`（宿主 `requests` row 10249，11:37:52，31 252 ms，HTTP 200）以错误结束：
+
+```text
+Cursor 流已输出后中断：Cursor BidiAppend 确认失败：error sending request for url
+(https://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend) → client error (Connect)
+→ tls handshake eof；此前断流诊断：Cursor RunSSE 读取失败（…未收到回合结束）
+```
+
+第一次连接在 30 秒寿命处被切断，续接那一次的上行 append 走了**新建的 TLS 连接**，
+握手以 `eof` 失败。插件把这次 append 视为「无法确认是否已送达」，因此**不重放**：
+重放有重复计费与重复推理的风险（`tests/forward-wasm.mjs` 的
+`an ambiguous initial append is not replayed` 固定了这条语义），改为如实返回 `partial`。
+这是本轮 32 次里唯一的失败，成因在连接建立阶段，不是插件转发逻辑缺陷；把它改成
+「新建连接有界重试一次」属于策略取舍，记在 `docs/13` 的 C 类（C-14）。
