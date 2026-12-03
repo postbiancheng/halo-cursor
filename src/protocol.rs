@@ -11,8 +11,7 @@
 //!
 //! * **Honoured** - the parameter changes what the plugin does:
 //!   `model`, `messages`, `tools`, `tool_choice` (the `none` case),
-//!   `reasoning_effort`, `response_format` (gates continuation),
-//!   `stream_options` (`include_usage`).
+//!   `reasoning_effort`, `stream_options` (`include_usage`).
 //! * **Forwarded as a hint** - passed to upstream as a requested parameter, but
 //!   the plugin cannot verify it took effect.
 //! * **Unsupported** - cannot be represented upstream. Each one is reported, and
@@ -61,6 +60,17 @@ pub fn unsupported(body: &Value) -> Vec<Unsupported> {
             name: "temperature",
             affects_correctness: false,
             detail: "采样参数由上游固定策略决定，本插件无法转发",
+        });
+    }
+    if present("response_format") || body["text"]["format"].is_object() {
+        // The plugin never forwards the schema, and it uses the field only to
+        // stop the reply from being continued into a second JSON document. A
+        // caller that believes its schema is enforced would be misled, so this
+        // is reported like any other constraint the plugin cannot keep.
+        out.push(Unsupported {
+            name: "response_format",
+            affects_correctness: true,
+            detail: "上游不保证按给定 schema 输出；本插件只据此禁止续接，避免把截断的 JSON 拼接后交给调用方",
         });
     }
     if present("parallel_tool_calls") && body["parallel_tool_calls"] == Value::Bool(false) {
@@ -149,6 +159,17 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "parallel_tool_calls");
         assert!(unsupported(&json!({"parallel_tool_calls": true})).is_empty());
+    }
+
+    #[test]
+    fn a_structured_request_is_reported_because_the_schema_is_not_enforced() {
+        let found = unsupported(&json!({"response_format": {"type": "json_object"}}));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "response_format");
+        assert!(found[0].affects_correctness);
+        let via_text = unsupported(&json!({"text": {"format": {"type": "json_schema"}}}));
+        assert_eq!(via_text.len(), 1);
+        assert_eq!(via_text[0].name, "response_format");
     }
 
     #[test]
