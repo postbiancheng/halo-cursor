@@ -8,6 +8,7 @@ mod errors;
 mod models;
 mod proto;
 mod proto_fields;
+mod protocol;
 mod stream;
 mod usage;
 

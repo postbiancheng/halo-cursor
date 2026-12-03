@@ -34,6 +34,19 @@ const RING_ID: &str = "diagnostics.recent";
 const RING_CAPACITY: usize = 20;
 const RING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// Every parameter name the plugin can report as unsupported.
+///
+/// Kept as a closed list because the field is `&'static str`: a name is interned
+/// from this table when a record is read back, so a hand-crafted record cannot
+/// inject an arbitrary string into a later report.
+const SUPPORTED_NAMES: &[&str] = &[
+    "max_tokens",
+    "stop",
+    "temperature",
+    "parallel_tool_calls",
+    "tool_choice",
+];
+
 /// What a request looked like from the plugin side.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
@@ -87,6 +100,10 @@ pub struct Record {
     /// from a zero cost, because "not reported" and "cost nothing" are different
     /// facts and a cost report that conflates them understates the bill.
     pub usage_missing: u32,
+    /// Request parameters the caller set that the plugin cannot honour. Names
+    /// only: a record travels on the caller's own stream, so it must never carry
+    /// the parameter values (a stop sequence or a prompt fragment would leak).
+    pub unsupported_params: Vec<&'static str>,
 }
 
 /// What one upstream attempt did.
@@ -224,6 +241,7 @@ impl Record {
             "upstreamCuts": self.upstream_cuts,
             "replays": self.replays,
             "usageMissing": self.usage_missing,
+            "unsupportedParams": self.unsupported_params,
             "extraInputTokens": self.extra_tokens().0,
             "extraOutputTokens": self.extra_tokens().1,
             "attemptDetails": self
@@ -264,6 +282,18 @@ impl Record {
             upstream_cuts: value["upstreamCuts"].as_u64().unwrap_or(0) as u32,
             replays: value["replays"].as_u64().unwrap_or(0) as u32,
             usage_missing: value["usageMissing"].as_u64().unwrap_or(0) as u32,
+            unsupported_params: value["unsupportedParams"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|name| {
+                            SUPPORTED_NAMES.iter().copied().find(|known| *known == name)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -394,6 +424,7 @@ mod tests {
             upstream_cuts: 1,
             replays: 1,
             usage_missing: 1,
+            unsupported_params: vec!["max_tokens", "stop"],
         };
         assert_eq!(Record::from_json(&record.as_json()), Some(record));
     }

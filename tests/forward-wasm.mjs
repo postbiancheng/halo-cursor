@@ -1332,3 +1332,84 @@ test("recovery cost is reported separately from the answer cost", () => {
   assert.equal(typeof record.upstreamCuts, "number")
   assert.equal(typeof record.replays, "number")
 })
+
+test("a parameter the plugin cannot honour is disclosed instead of silently ignored", () => {
+  // Requirement 6: dropping max_tokens on the floor would let a caller believe the
+  // reply is bounded when it is not. The notice rides on the first frame, which
+  // OpenAI clients ignore, so nothing about the reply shape changes.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      max_tokens: 32,
+      stop: ["SECRET-STOP-SEQUENCE"],
+    },
+    attempts: [{chunks: [content("hi"), end()]}],
+  })
+  assert.equal(run.done, true)
+  const notice = run.frames.find((f) => f.notice)
+  assert.ok(notice, "the first frame must disclose the unsupported parameter")
+  assert.match(notice.notice, /max_tokens/)
+  assert.match(notice.notice, /stop/)
+  // The value itself is never echoed: a stop sequence can be a prompt fragment.
+  assert.equal(run.raw.includes("SECRET-STOP-SEQUENCE"), false)
+  const record = run.diagnostics
+  assert.deepEqual(record.unsupportedParams.sort(), ["max_tokens", "stop"])
+})
+
+test("a sampling parameter is recorded without spamming the caller", () => {
+  // temperature cannot change whether a task succeeds, so it is recorded in the
+  // diagnostics but not surfaced on the stream.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      temperature: 0.1,
+      top_p: 0.5,
+    },
+    attempts: [{chunks: [content("hi"), end()]}],
+  })
+  assert.equal(run.done, true)
+  assert.equal(run.frames.some((f) => f.notice), false)
+  assert.deepEqual(run.diagnostics.unsupportedParams, ["temperature"])
+})
+
+test("include_usage false drops the usage block, true keeps it", () => {
+  // Requirement 6: the flag is part of the negotiated response shape.
+  const off = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stream_options: {include_usage: false},
+    },
+    attempts: [{chunks: [content("hi"), usage, end()]}],
+  })
+  assert.equal(off.done, true)
+  assert.equal(off.frames.at(-1).usage, undefined)
+
+  const on = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stream_options: {include_usage: true},
+    },
+    attempts: [{chunks: [content("hi"), usage, end()]}],
+  })
+  assert.equal(on.done, true)
+  assert.equal(typeof on.frames.at(-1).usage.total_tokens, "number")
+})
+
+test("tool_choice none still disables the tool catalogue", () => {
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      tools: [{type: "function", function: {name: "lookup", parameters: {type: "object"}}}],
+      tool_choice: "none",
+    },
+    attempts: [{chunks: [content("hi"), end()]}],
+  })
+  assert.equal(run.done, true)
+  assert.equal(run.diagnostics.unsupportedParams.length, 0)
+})
+

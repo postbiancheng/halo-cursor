@@ -3,7 +3,7 @@
 use super::{
     auth, client, codes, config, errors, models,
     proto::{self, Field, FrameDecoder, Pb},
-    proto_fields as f,
+    proto_fields as f, protocol,
     stream::{
         self, decide_end, AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd,
         Timeouts, ToolCallState, UsageState,
@@ -540,6 +540,10 @@ struct StreamOut<'a> {
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
     notice: Option<String>,
+    /// `stream_options.include_usage` as the caller set it. `None` means the
+    /// caller did not say, in which case usage keeps being attached to the final
+    /// chunk (the pre-0.2.3 behaviour, so no existing client changes).
+    include_usage: Option<bool>,
 }
 
 impl StreamOut<'_> {
@@ -632,10 +636,21 @@ impl StreamOut<'_> {
             self.emit(json!({"content": released}), Value::Null, None)?;
         }
         self.record_usage(usage);
+        let payload = self.usage.openai();
+        if self.include_usage == Some(false) {
+            // Requirement 6: OpenAI omits the usage block entirely when the caller
+            // turned it off. Sending it anyway would be harmless to most clients
+            // but is still a lie about the negotiated shape, so it is honoured.
+            return self.emit(
+                json!({}),
+                json!(if tools { "tool_calls" } else { "stop" }),
+                None,
+            );
+        }
         self.emit(
             json!({}),
             json!(if tools { "tool_calls" } else { "stop" }),
-            Some(self.usage.openai()),
+            Some(payload),
         )
     }
 
@@ -767,6 +782,28 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
     // (an older catalog must not break a model upstream accepts), but the
     // caller is told, so the reply is never silently attributed to a model
     // the user did not pick.
+    // Requirement 6: a parameter that cannot be forwarded must not be silently
+    // ignored when ignoring it can change what the caller receives. Sampling
+    // knobs only change style, so they are recorded but not surfaced; a length
+    // limit, a stop sequence or a forced tool choice change the task itself.
+    let limits = protocol::unsupported(&body);
+    diag.unsupported_params = limits.iter().map(|item| item.name).collect();
+    let parameter_note: Option<String> = {
+        // The parameter name is part of the message: a caller told only that
+        // "something" was downgraded cannot tell which constraint to drop.
+        let blocking: Vec<String> = limits
+            .iter()
+            .filter(|item| item.affects_correctness)
+            .map(|item| format!("{}（{}）", item.name, item.detail))
+            .collect();
+        (!blocking.is_empty()).then(|| {
+            format!(
+                "本次请求包含本插件无法支持的参数，已按上游能力降级执行：{}",
+                blocking.join("；")
+            )
+        })
+    };
+    let include_usage = protocol::include_usage(&body);
     let model_note: Option<String> = resolved.unlisted.then(|| {
         format!("模型 {model_raw} 不在当前模型目录中，已按原样转发；若上游不识别该名称，可能返回错误或使用上游默认模型")
     });
@@ -790,7 +827,12 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         usage: UsageState::default(),
         max_output_bytes: timeouts.max_output_bytes,
         resume: stream::ResumeFilter::inactive(),
-        notice: model_note,
+        notice: match (model_note, parameter_note) {
+            (Some(model), Some(params)) => Some(format!("{model}；{params}")),
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            (None, None) => None,
+        },
+        include_usage,
     };
     let mut context = RunContext::new(messages, &tools);
     // Requirement 6.9: a resumed generation is a fresh sample, so it cannot be

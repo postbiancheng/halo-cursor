@@ -1,0 +1,166 @@
+//! OpenAI request-parameter handling.
+//!
+//! Requirement 6 of the 0.2.3 plan asks for an explicit support boundary per
+//! parameter instead of a silent ignore. The upstream RunSSE call has no field
+//! for sampling knobs, so several OpenAI parameters cannot be forwarded at all.
+//! Dropping them silently would let a caller believe a constraint is in force
+//! when it is not, so this module classifies every parameter into one of three
+//! groups and the forwarder reports the ones it cannot honour.
+//!
+//! The three groups:
+//!
+//! * **Honoured** - the parameter changes what the plugin does:
+//!   `model`, `messages`, `tools`, `tool_choice` (the `none` case),
+//!   `reasoning_effort`, `response_format` (gates continuation),
+//!   `stream_options` (`include_usage`).
+//! * **Forwarded as a hint** - passed to upstream as a requested parameter, but
+//!   the plugin cannot verify it took effect.
+//! * **Unsupported** - cannot be represented upstream. Each one is reported, and
+//!   the subset that can change what the caller receives is surfaced on the
+//!   first frame so a task cannot silently violate its own constraints.
+
+use serde_json::Value;
+
+/// A parameter the plugin cannot honour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unsupported {
+    /// The OpenAI field name, as the caller wrote it.
+    pub name: &'static str,
+    /// Whether ignoring it can change what the caller receives, as opposed to
+    /// only changing style. Only these are surfaced on the stream, because a
+    /// notice on every request that sets `temperature` would be pure noise.
+    pub affects_correctness: bool,
+    /// What the plugin does instead, in one sentence for the caller.
+    pub detail: &'static str,
+}
+
+/// Which parameters this request sets that the plugin cannot honour.
+///
+/// Only parameters that are actually present are reported: a caller who never
+/// sets `stop` does not need to be told that `stop` is unsupported.
+pub fn unsupported(body: &Value) -> Vec<Unsupported> {
+    let mut out = Vec::new();
+    let present = |key: &str| body.get(key).is_some_and(|value| !value.is_null());
+
+    if present("max_tokens") || present("max_completion_tokens") {
+        out.push(Unsupported {
+            name: "max_tokens",
+            affects_correctness: true,
+            detail: "上游不提供输出长度上限，回复不会被截断在该值上",
+        });
+    }
+    if present("stop") && body["stop"] != Value::Null {
+        out.push(Unsupported {
+            name: "stop",
+            affects_correctness: true,
+            detail: "上游不支持停止序列，回复不会在该字符串处终止",
+        });
+    }
+    if present("temperature") || present("top_p") {
+        out.push(Unsupported {
+            name: "temperature",
+            affects_correctness: false,
+            detail: "采样参数由上游固定策略决定，本插件无法转发",
+        });
+    }
+    if present("parallel_tool_calls") && body["parallel_tool_calls"] == Value::Bool(false) {
+        out.push(Unsupported {
+            name: "parallel_tool_calls",
+            affects_correctness: true,
+            detail: "上游可能在同一回合返回多个工具调用，本插件不会丢弃其中的调用",
+        });
+    }
+    match body["tool_choice"].as_str() {
+        Some("required") => out.push(Unsupported {
+            name: "tool_choice",
+            affects_correctness: true,
+            detail: "上游不保证一定返回工具调用，本插件无法强制",
+        }),
+        _ => {
+            if body["tool_choice"].is_object() {
+                out.push(Unsupported {
+                    name: "tool_choice",
+                    affects_correctness: true,
+                    detail: "上游不支持指定具体工具，本插件只传递工具目录",
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `stream_options.include_usage`, when the caller set it explicitly.
+///
+/// OpenAI only includes a usage block when this is true. The plugin used to
+/// attach usage to the final content chunk unconditionally, which is friendlier
+/// for clients that never set the flag but does not match the specification when
+/// a caller turns it off. The distinction is kept rather than resolved one way,
+/// so an existing caller keeps its current behaviour.
+pub fn include_usage(body: &Value) -> Option<bool> {
+    body.pointer("/stream_options/include_usage")
+        .and_then(Value::as_bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_plain_request_has_nothing_to_report() {
+        let body = json!({"model": "auto", "messages": []});
+        assert!(unsupported(&body).is_empty());
+        assert_eq!(include_usage(&body), None);
+    }
+
+    #[test]
+    fn a_length_limit_is_reported_as_correctness_relevant() {
+        let body = json!({"max_tokens": 100});
+        let found = unsupported(&body);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "max_tokens");
+        assert!(found[0].affects_correctness);
+    }
+
+    #[test]
+    fn sampling_knobs_are_reported_but_never_surfaced_on_the_stream() {
+        // A notice for every request that sets temperature would be noise: the
+        // value cannot change whether the task succeeds.
+        let body = json!({"temperature": 0.2, "top_p": 0.9});
+        let found = unsupported(&body);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].affects_correctness);
+    }
+
+    #[test]
+    fn a_forced_tool_choice_is_reported_but_none_is_honoured() {
+        assert!(unsupported(&json!({"tool_choice": "none"})).is_empty());
+        assert!(unsupported(&json!({"tool_choice": "auto"})).is_empty());
+        let required = unsupported(&json!({"tool_choice": "required"}));
+        assert_eq!(required.len(), 1);
+        assert!(required[0].affects_correctness);
+        let specific = unsupported(&json!({"tool_choice": {"type": "function"}}));
+        assert_eq!(specific.len(), 1);
+    }
+
+    #[test]
+    fn disabling_parallel_calls_is_reported_because_calls_are_not_dropped() {
+        let found = unsupported(&json!({"parallel_tool_calls": false}));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "parallel_tool_calls");
+        assert!(unsupported(&json!({"parallel_tool_calls": true})).is_empty());
+    }
+
+    #[test]
+    fn include_usage_is_read_only_when_set_explicitly() {
+        assert_eq!(include_usage(&json!({})), None);
+        assert_eq!(
+            include_usage(&json!({"stream_options": {"include_usage": true}})),
+            Some(true)
+        );
+        assert_eq!(
+            include_usage(&json!({"stream_options": {"include_usage": false}})),
+            Some(false)
+        );
+    }
+}
