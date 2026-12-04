@@ -363,3 +363,18 @@ SMOKE PASS
 - 历史证据：`requests` 表中 `client=deepseek-harness` 且 `provider=halo-cursor` 共 **227 次**，最近一次 2026-12-03 13:59，说明 DSH GUI → 宿主 → 本插件的链路本身可用。
 - **0.2.4 下的 DSH 桌面任务未在本次自动化里跑**：本机没有可脚本化的 `dsh` 命令行（`app.asar` 内无 CLI 入口），桌面 GUI 需要在模型选择器里人工切换。如实标为待人工验证，不用 OpenCode 的结果代替 DSH。
   人工验证只需一步：在 DSH 模型选择器里选 `agent2api/cursor/auto` 跑任意一次带工具的任务，再查 `requests` 表里 `client=deepseek-harness, provider=halo-cursor` 的新记录。
+
+
+## 0.2.4 发布记录（2026-12-04 09:04）
+
+| 项 | 值 |
+| --- | --- |
+| tag | `v0.2.4`（annotated，指向 `58b3144`） |
+| Release | https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.4 |
+| 安装包 | `agent2api-wasm-halo-cursor-0.2.4.zip`，236 863 B |
+| SHA256 | `6a55188c9696012638868a258443b87535a0276ab272c0250037a245d0594eca` |
+| build-info | `git_commit=58b3144573f150f406523a0ec31bf7ad5f3ab690`、`worktree=clean`、`wasm_sha256=2b9ca68c423b4ea97fe948ae3bc6c8c008bbb18eaf05cbf0e9ee76f44720e632` |
+
+产物核验：从 Release 下载的 zip 与本地打包字节一致（同一 SHA256），包内 6 个文件（`halo-cursor.wasm` 583 053 B、`pack.json`、`wasm.json`、`assets/` 两个图标、目录项）。安装到宿主后 `/api/plugins` 显示 `version=0.2.4`、`startup.phase=ready`。
+
+**CI 说明**：本次 push（`58b3144`）与 tag（`v0.2.4`）未触发 GitHub Actions —— 当时 GitHub 状态页报「Partially Degraded Service」，仓库侧 workflows 均为 `active`、权限 `enabled=true`，refs 已确认在远端（`git ls-remote` 可读到 `v0.2.4`），属平台侧未投递事件。因此发布由本地 `./scripts/pack.sh` + `gh release create` 完成。等 Actions 恢复后，`.github/workflows/release.yml` 会发现该 tag 的 Release 已存在且三个资产齐全，按既有逻辑跳过发布（不会产生重复资产）。
