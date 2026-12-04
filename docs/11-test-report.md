@@ -1,11 +1,11 @@
-# 测试报告（0.2.4）
+# 测试报告（0.2.5）
 
 ## 一、总览
 
 | 层级 | 数量 | 结果 | 命令 |
 | --- | --- | --- | --- |
-| Rust 单元测试 | 136 | 全通过 | `cargo test --locked --all-targets` |
-| WASM 集成测试 | 83 | 全通过 | `node --test tests/forward-wasm.mjs`（先 `cargo build --locked --release --target wasm32-unknown-unknown`） |
+| Rust 单元测试 | 143 | 全通过 | `cargo test --locked --all-targets` |
+| WASM 集成测试 | 87 | 全通过 | `node --test tests/forward-wasm.mjs`（先 `cargo build --locked --release --target wasm32-unknown-unknown`） |
 | 格式检查 | — | 通过 | `cargo fmt --all -- --check` |
 | 静态检查（host） | — | 0 warning | `cargo clippy --locked --all-targets -- -D warnings` |
 | 静态检查（wasm32） | — | 0 warning | `cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings` |
@@ -19,27 +19,28 @@
 | 长流冒烟 | 原生 1 目标 + 续接 1 段 | 原生如实报「未达成」 | `./scripts/smoke-local.sh` |
 | 客户端版本对照 | 3 个 `x-cursor-client-version` × 2 次 | 见 §4.7 | `node scripts/version-probe.mjs` |
 
-各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；0.2.3 为 113 / 81；**0.2.4 为 136 / 83**。
+各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；0.2.3 为 113 / 81；0.2.4 为 136 / 83；**0.2.5 为 143 / 87**。
 
-## 二、单元测试分布（113）
+## 二、单元测试分布（143）
 
 | 模块 | 数量 | 覆盖重点 |
 | --- | --- | --- |
-| `src/stream.rs` | 35 | 六类期限独立、结束判定全分支、续接预算与退避、结构化输出禁续接、零产出重启、仅推理转续接、工具批语义、用量下限 |
-| `src/resume.rs` | 17 | 跨增量/跨帧去重、中文与 UTF-8 边界、字节与字符双下限、合法重复不被删、超窗口内容宁可多输出、持有到期释放、`flush` 不丢正文、`dropped` 计数 |
+| `src/stream.rs` | 38 | 六类期限独立、结束判定全分支、续接预算与退避、结构化输出禁续接、零产出重启、仅推理转续接、工具批语义、用量下限 |
+| `src/resume.rs` | 18 | 跨增量/跨帧去重、中文与 UTF-8 边界、字节与字符双下限、合法重复不被删、超窗口内容宁可多输出、持有到期释放、`flush` 不丢正文、`dropped` 计数 |
+| `src/stop.rs` | 16 | 最早停止位置（含未完成的长标记）、重叠与前缀标记、跨增量、Unicode 字符边界、flush 释放未完成候选 |
 | `src/errors.rs` | 9 | retry-after、鉴权/额度/内容分类、宿主四变体映射（`host_kind`/`host_view`）、gRPC 名字映射 |
 | `src/proto.rs` | 8 | 帧长/批次越界、wire 标志、半帧保留、字段号越界、变长整数截断、非 UTF-8 替换、零长结束帧 |
-| `src/protocol.rs` | 7 | 每个 OpenAI 参数的支持边界（`max_tokens`/`stop`/采样参数/`tool_choice`/`parallel_tool_calls`/`response_format`）、`stream_options` 只读 |
+| `src/protocol.rs` | 9 | 每个 OpenAI 参数的支持边界（`max_tokens`/`stop`/采样参数/`tool_choice`/`parallel_tool_calls`/`response_format`）、`stream_options` 只读 |
 | `src/diagnostics.rs` | 7 | 记录往返、环有界、`output_ms`、额外 token 只计第 2 次之后的 attempt、快照形状、旧记录兼容 |
 | `src/usage.rs` | 6 | 套餐窗口、On-demand、赠金、Grok Bot、可选来源失败记账 |
-| `src/tools.rs` | 5 | 工具 id 可逆编码：安全 id 原样透传、含换行的 id 往返、已带标记的再次转义、调用方编造的 id 不改写、空 id 走兜底 |
+| `src/tools.rs` | 11 | 工具 id 可逆编码：安全 id 原样透传、含换行的 id 往返、已带标记的再次转义、调用方编造的 id 不改写、空 id 走兜底 |
 | `src/models.rs` | 5 | 目录解析、variant 选择、未知模型标记 unlisted |
 | `src/codes.rs` | 5 | 每个码归入已知分类、前缀与唯一性、kind 映射 |
-| `src/chat.rs` | 5 | 参数解析拒绝非法 JSON、六类期限独立、续接判定不被转成失败、401 刷新只一次且只在首字节前 |
+| `src/chat.rs` | 7 | 参数解析拒绝非法 JSON、六类期限独立、续接判定不被转成失败、401 刷新只一次且只在首字节前 |
 | `src/client.rs` | 3 | JWT 过期提示钳制、已过期不被推入未来、无有效载荷返回空 |
 | `src/auth.rs` | 1 | 公开账号视图不泄露密钥 |
 
-## 三、WASM 集成测试（83）
+## 三、WASM 集成测试（87）
 
 通过自建宿主桩（`hostRun`）在**真实 WASM 二进制**上跑完整转发路径。0.2.3 新增 17 项，其余为 0.2.2 及更早累积。
 
@@ -48,6 +49,7 @@
 | 跨增量去重（新增） | 跨 delta 的重复只发一次、跨帧重复只发一次、无重复时原样发出、合法短重复保留、中文重复按字符边界裁剪、`resumeDroppedBytes` 与删掉的字节一致 |
 | 慢推理（新增） | 仅推理时被切断 → 续接并折回思考（`continues=1, replays=0`）、预算为 0 时只发一次上游请求并如实报 `cursor_partial_stream` |
 | 工具 id（新增） | 上游发出的含换行 id 回传时恢复成原始字节、调用方看到的 id 不含控制字符 |
+| 停止序列与取消（0.2.5 新增） | 两种取消形态都不交付扣留正文与结束帧、失败时交付扣留的尾字节、命中停止序列只收尾一次且不续接、停止标记跨续接仍被识别 |
 | 断流与重放 | 零产出切断重放同一请求（`attempts=2, continues=0`）、已发出工具调用后不重放、模糊的 append 失败不重放 |
 | 工具批 | MCP 握手不计入已应答、只有握手就断流时重放、批次未完成不提前结束 |
 | 续接 | 上限跟随配置（5 → 6 次 attempt）、退避序列 `[250, 500]`、结构化输出禁续接 |

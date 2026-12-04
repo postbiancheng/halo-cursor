@@ -1,4 +1,4 @@
-# 资源上限与内存语义（0.2.2）
+# 资源上限与内存语义（0.2.5）
 
 本文件回答生产计划 §8：`wasm.json` 里的 `memory_mib` / `concurrency` 到底是什么，插件内部有哪些缓冲，边界是怎么测的，哪些结论是**实测**、哪些只是**声明**。
 
@@ -27,7 +27,7 @@
 | Connect 批次（未消费输入缓冲 + 单次 push 产出） | 4 MiB | `src/proto.rs:273` `MAX_BATCH_BYTES` | 同上 |
 | 单批次帧数 | 16 384 | `src/proto.rs` `MAX_BATCH_FRAMES` | 同上 |
 | gzip 解压产物 | 2 MiB（`.take(MAX_FRAME_BYTES+1)`） | `src/proto.rs:326` | 超限报「解压后超出大小限制」，不做无界解压 |
-| 单次生成累计正文 | 8 MiB | `src/stream.rs` `max_output_bytes` | 502 `cursor_plugin_resource_limit`，消息说明缓冲上限 |
+| 单次生成累计正文 + 推理 | 8 MiB（两者之和） | `src/stream.rs` `max_output_bytes`，由 `src/chat.rs` `charge_output` 统一判定 | 502 `cursor_plugin_resource_limit`，消息说明缓冲上限；0.2.5 起推理内容计入、结算路径不再绕过 |
 | 续接去重窗口 | 400 字节 | `src/stream.rs` `RESUME_OVERLAP_LIMIT` | 只影响裁剪，不累积 |
 | 诊断环 | 20 条 / 24 小时 | `src/diagnostics.rs` | 丢弃最旧记录 |
 

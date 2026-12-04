@@ -1,4 +1,4 @@
-# 真实请求报告（0.2.0）
+# 真实请求报告（累计至 0.2.5）
 
 本报告记录整改后插件在**本机真实 Agent2API 宿主 + 真实 Cursor 账号**上的运行结果，不是模拟或桩数据。
 
@@ -378,3 +378,58 @@ SMOKE PASS
 产物核验：从 Release 下载的 zip 与本地打包字节一致（同一 SHA256），包内 6 个文件（`halo-cursor.wasm` 583 053 B、`pack.json`、`wasm.json`、`assets/` 两个图标、目录项）。安装到宿主后 `/api/plugins` 显示 `version=0.2.4`、`startup.phase=ready`。
 
 **CI 说明**：本次 push（`58b3144`）与 tag（`v0.2.4`）未触发 GitHub Actions —— 当时 GitHub 状态页报「Partially Degraded Service」，仓库侧 workflows 均为 `active`、权限 `enabled=true`，refs 已确认在远端（`git ls-remote` 可读到 `v0.2.4`），属平台侧未投递事件。因此发布由本地 `./scripts/pack.sh` + `gh release create` 完成。等 Actions 恢复后，`.github/workflows/release.yml` 会发现该 tag 的 Release 已存在且三个资产齐全，按既有逻辑跳过发布（不会产生重复资产）。
+
+**CI 补验（0.2.5 期间核对，2026-12-04 09:44）**：GitHub Actions 恢复后补投了 v0.2.4 的事件，`release` workflow（run `47241418533`）实际执行完成，结论 `success`：
+
+| job | 步骤 | 结论 |
+| --- | --- | --- |
+| `check / test` | fmt、clippy（host + wasm32）、`cargo test`、`./scripts/pack.sh`、`node --test tests/forward-wasm.mjs`、包元数据校验 | 全部 `success` |
+| `release` | `Check release` | `success` |
+| `release` | `Pack`、`Publish GitHub Release` | `skipped` —— 检测到 Release 已存在且 ZIP / `.sha256` / `.build-info` 三资产齐全 |
+
+即：手工发布没有留下需要清理的重复资产，幂等守卫按设计生效；「远程 CI 未验证」这一项在 0.2.5 关闭。
+
+## 0.2.5 实测记录（2026-12-04 09:36–09:47）
+
+宿主 `http://127.0.0.1:3065`，插件 `agent2api-wasm-halo-cursor` **0.2.5**（`startup.phase=ready`，attempt 9，loading 3 ms / registering 15 ms），账号与模型同前。
+
+### 冒烟（`./scripts/smoke-local.sh`）
+
+| 项 | 结果 |
+| --- | --- |
+| 插件版本与就绪 | `OK: plugin 0.2.5 ready` |
+| 模型目录 | 52 个 halo-cursor 模型，`auto` 在列 |
+| `models.refresh` | 完成 |
+| 账号 | 找到启用的 halo-cursor 账号 |
+| 用量 | `available=33.95`、2 个窗口、credits 可用 |
+| 短对话 | TTFT 2.06 s，1 个增量，**无宿主侧重试**，`attempts=1 continues=0 endReason=end_frame` |
+| 生成级续接 | 客户端跨度 68.6 s、1 529 增量、5 794 字符；插件 `attempts=3 continues=2`，`endReason=end_frame`，`partial=False` |
+| 设置还原 | `maxStreamContinues` 用后还原为 2 |
+
+原生单连接长流段（40/60/120/300 s）本次按 `HALO_CURSOR_NATIVE_DURATIONS=""` 跳过，脚本如实打印 `WARN: ... the single-connection claim is NOT covered by this run`；该项仍是 C-11 的既有事实，不因本轮修复改变。
+
+### 真实工具调用（`node scripts/tool-call-test.mjs`）
+
+11 通过 / 0 失败 / 1 跳过，与 0.2.4 一致：单调用完整、两个调用 id 不冲突、工具结果回合、第二轮调用、中文与换行参数、大参数不截断（1 775 字符）、正文与调用同帧、失败结果不破坏回合、未声明工具不臆造、结果按 id 匹配、取消后仍可用。
+
+### 输出完整性（`node scripts/output-integrity.mjs`）
+
+6/6：编号 40 行连续、标记长文 2 942 字符（下限 1 200）、可执行代码 26 行可解析、Markdown 5 168 字符（2 代码块 / 12 标题）、多语言 4 标记顺序正确无重复、Python 55 行括号平衡。本轮 6 个用例都是单次 attempt 完成（`continues=0`），未触发续接。
+
+### stop 参数专项（真实宿主）
+
+| 请求 | 结果 |
+| --- | --- |
+| `stop: ["10"]`，要求「1 到 30，每行一个」 | 流式：content 截止 `"1\\n2\\n…9\\n"`（18 字符）、`finish_reason=stop`、结束帧恰好 1 个、`[DONE]` 恰好 1 个，**不含 `10`** |
+| 同一请求不带 `stop` | 80 字符，正常输出到 30 |
+| 17 个标记 | 400 `cursor_request_invalid`，消息「最多支持 16 个 stop 停止序列，本次请求给了 17 个」 |
+| 单个 257 字节标记 | 400，「单个 stop 停止序列最长 256 字节，本次请求最长的一条为 257 字节」 |
+| 16 × 128 字节标记 | 400，「累计最长 1024 字节，本次请求共 2816 字节」 |
+| `stop: [7, "END"]` | 400，「数组中的非字符串元素无法作为停止序列」 |
+| `stop: {"a": 1}` | 400，「其他类型无法作为停止序列」 |
+
+注意：宿主会在插件错误消息前加 `Cursor 上游请求失败：` 前缀（宿主生成），因此本地校验的 400 也带这个词；状态码与错误码不受影响。
+
+### 取消与结束帧
+
+由 `tests/forward-wasm.mjs` 的两个新用例确定性覆盖（真实上游无法按需在指定时刻注入取消）：宿主写 499 与上游读 499 两种形态都不交付扣留正文、不发结束帧；失败路径交付扣留的尾字节；命中停止序列只收尾一次且不续接。

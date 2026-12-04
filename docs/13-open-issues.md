@@ -1,4 +1,4 @@
-# 未解决问题与能力限制清单（0.2.3）
+# 未解决问题与能力限制清单（0.2.5）
 
 本文件如实列出**本轮整改后仍然存在**的问题。区分三类：
 
@@ -48,7 +48,7 @@
 | 登录流程端到端自动化 | 未做 | 需要人工在浏览器完成 OAuth，无法自动化；`allowed_hosts` 已保留完整清单 |
 | 真实上游异常路径 | 无法按需复现 | 31 秒 close_notify、容量错误、Max Mode 错误都是概率性的；由桩测试覆盖，已在 `docs/10` 明确区分「真实已验证」与「仅桩验证」 |
 | 批内断流（真实上游） | `scripts/tool-call-test.mjs` 里标记为 SKIP | 无法在真实上游的指定时刻注入切断；确定性覆盖在 `tests/forward-wasm.mjs` |
-| DSH 桌面客户端任务验收 | 0.2.4 未做 | 本机没有可脚本化的 `dsh` CLI（`app.asar` 内无 CLI 入口），桌面端需要人工在模型选择器里切换。历史 `requests` 表有 227 次 `client=deepseek-harness`+`provider=halo-cursor` 记录，证明该链路可用；0.2.4 的桌面任务列为待人工验证，不用 OpenCode 的结果代替 |
+| DSH 桌面客户端任务验收 | 0.2.5 仍未做 | 本机没有可脚本化的 `dsh` CLI（`app.asar` 内无 CLI 入口），桌面端需要人工在模型选择器里切换。历史 `requests` 表有 227 次 `client=deepseek-harness`+`provider=halo-cursor` 记录，证明该链路可用；0.2.4 与 0.2.5 的桌面任务都列为待人工验证，不用 OpenCode 的结果代替 |
 | 单实例内并发 | 未做 | 宿主按 `concurrency: 8` 起多实例；真实并发脚本验证的是 1/2/4/8 个并行客户端请求 |
 | 图片能力 | `capabilities.images = false` | 上游对话协议未提供图片输入通路，本轮不改协议 |
 
