@@ -45,6 +45,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
 | [docs/15-stability-report.md](docs/15-stability-report.md) | 长期稳定性报告：任务成功率、首字延迟、断流率、续接成功率、错误分布 |
 | [docs/16-resource-limits.md](docs/16-resource-limits.md) | 资源上限与内存语义：每处缓冲的上限、实测线性内存、能证明什么与不能证明什么 |
+| [experiments/transport-probe/](experiments/transport-probe/README.md) | 传输层独立调查（不进安装包）：C-11 对照实验、h2 可行性、RunPoll 协议结论、Loon 出口取证 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
 | [docs/archive/](docs/archive/README.md) | 历史阶段报告（0.1.13–0.2.2 过程记录，结论已被取代） |
 
