@@ -314,3 +314,52 @@ SMOKE PASS
 - 资产：`agent2api-wasm-halo-cursor-0.2.3.zip` 233 294 B（sha256 `888ce728a2b64c981fb6031b57b313c9e70f6faed8cf0c88ab40cbe391206f4e`，`shasum -a 256 -c` 通过、`unzip -tq` 无错、6 个条目）、`.zip.sha256` 103 B、`.zip.build-info` 144 B（`git_commit=a1b232e351e16363fd98549dbc59f7b33e11ee10`、`worktree=clean`、`wasm_sha256=667ffc045eddab1202f8182c60b8d91233c1933022f58df64aaf27fb894a52a3`）。
 - 跨平台构建差异（同 0.2.0/0.2.1 结论）：本机 aarch64-darwin 构建的 wasm 为 `00be8bfc…`、zip 为 `b4573cd0…`，CI 的 x86_64-linux 构建为 `667ffc04…`；校验以 `.build-info` 的 `git_commit` + `.zip.sha256` 为准，不跨平台比对 wasm 哈希。
 - 把**下载的 Release 包**装进本机宿主（HTTP 200）后冒烟：原生 40 秒目标在输出 23.9 秒后被上游切断（`transport_cut`，插件 attempts=1、continues=0、宿主 attempts=1，非插件超时）；续接段由 2 次续接修复到 `end_frame`（1 530 增量、5 956 字符、plugin attempts=3/continues=2、66.9 秒）。脚本以退出码 3 报告「原生单连接长流未验证」，其余检查全部通过——与 `docs/13` C-11 记录的第三方 30 秒连接寿命一致，不是该产物的缺陷。
+
+## 0.2.4 实测记录（2026-12-04 08:47–09:00）
+
+插件 0.2.4 用宿主自己的安装接口装入（`POST /api/plugins/install`，body `{"packB64": "<zip 的 base64>"}`），没有用文件覆盖的方式手工替换。安装后 `/api/plugins` 显示 `version=0.2.4`、`startup.phase=ready`、启动耗时 11 ms。
+
+| 项 | 值 |
+| --- | --- |
+| 宿主 | Agent2API，`http://127.0.0.1:3065` |
+| 插件 | `agent2api-wasm-halo-cursor` 0.2.4（`dist/agent2api-wasm-halo-cursor-0.2.4.zip`，231 KB） |
+| 模型 | `cursor/auto`（宿主可列 52 个 halo-cursor 模型） |
+| 账号 | 1 个已启用 `halo-cursor` 账号，`usage available=34.22 windows=2 credits=True` |
+| 区间请求数 | 71 次 halo-cursor 请求：67 × 200、1 × 408（用户取消）、3 × 400（本轮新增的显式拒绝） |
+
+### 冒烟（`./scripts/smoke-local.sh`）
+
+- `plugin 0.2.4 ready`、`/v1/models` 含 52 个 halo-cursor 模型且 `auto` 存在、`models.refresh` 完成、账号可用、用量可读。
+- 短对话 TTFT 1.91 s，宿主未重试；线上诊断 `attempts=1 continues=0 endReason='end_frame'`。
+- **原生长流四项（40/60/120/300 s）全部 UNMET**：上游分别在 20.6/16.6/2.2/11.9 s 先关连接（`endReason='transport_cut'`，插件 `attempts=1 continues=0`，无插件侧超时）。这是 C-11（上游每条连接约 30 s 寿命）的既有事实，冒烟如实报「未达成」，不是本轮回归。
+- **续接段通过**：一次真实切断由 3 次生成级续接修复，长 5 672 字符，`endReason='end_frame'`、`partial=False`。
+
+### 真实工具调用（`node scripts/tool-call-test.mjs`）
+
+11 通过 / 0 失败 / 1 跳过（跳过项需要在批内注入切断，由 `tests/forward-wasm.mjs` 确定性覆盖）。覆盖：单个调用、同回合两个调用 id 不冲突、工具结果回填、第二轮、含中文/换行/引号的参数、大参数不截断、正文与调用并存、失败结果、未声明工具不臆造、结果按 id 配对、取消后仍可用。
+
+### 真实客户端任务（`bash scripts/client-check.sh`，OpenCode v2.1.4，隔离目录）
+
+10/10 通过：普通提问、长文、长代码、新建文件、修改文件、多文件改动、运行测试并读结果、按失败测试继续修复、同一会话第二轮工具调用、用户取消后仍可用。全部按磁盘上的结果判定，不看 HTTP 状态码。
+
+### 输出完整性（`node scripts/output-integrity.mjs`）
+
+6/6：编号序列 40 行连续、标记长文（3 150 字符跨标记，2 次 attempt、1 次续接）、可执行代码 33 行可解析、Markdown（6 409 字符、13 标题、2 代码块、1 次续接）、多语言标记顺序正确无重复、Python 括号平衡。
+
+### §5 参数策略的真实上游验证
+
+| 请求 | 结果 |
+| --- | --- |
+| `stop: ["3"]` + 「输出 1 到 5，每行一个」 | content `"1\\n2\\n"`、`finish_reason="stop"`、**不含 4/5** —— 输出侧确实被截断 |
+| `n: 2` | 400 `cursor_request_invalid`，消息说明每次生成只返回 1 个 choice |
+| `logprobs: true` | 400 `cursor_request_invalid`，消息说明上游不返回 token 概率 |
+| `response_format.json_schema.strict: true` | 400 `cursor_request_invalid` |
+| `response_format: {"type":"json_object"}` | **200**，正常返回 JSON，说明拒绝范围没有扩大 |
+
+宿主会在插件错误消息前加上 `Cursor 上游请求失败：` 前缀（宿主生成，非插件文案），因此本地参数校验的 400 也会带这个词，属可读性瑕疵，不影响状态码与错误码。
+
+### DSH 客户端
+
+- 历史证据：`requests` 表中 `client=deepseek-harness` 且 `provider=halo-cursor` 共 **227 次**，最近一次 2026-12-03 13:59，说明 DSH GUI → 宿主 → 本插件的链路本身可用。
+- **0.2.4 下的 DSH 桌面任务未在本次自动化里跑**：本机没有可脚本化的 `dsh` 命令行（`app.asar` 内无 CLI 入口），桌面 GUI 需要在模型选择器里人工切换。如实标为待人工验证，不用 OpenCode 的结果代替 DSH。
+  人工验证只需一步：在 DSH 模型选择器里选 `agent2api/cursor/auto` 跑任意一次带工具的任务，再查 `requests` 表里 `client=deepseek-harness, provider=halo-cursor` 的新记录。
