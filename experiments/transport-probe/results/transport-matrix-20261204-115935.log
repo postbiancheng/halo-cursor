@@ -1,0 +1,44 @@
+== transport matrix ==
+started 2026-12-04 11:59:35 CST
+default route iface: utun8
+
+-- A. HTTP/1.1 SSE, no upstream bytes --
+stream.wikimedia.org               EOF       since_req= 30.01s down=    935896B bumps=  0 alpn=http/1.1 tcp=0.005s tls=0.899s
+stream.wikimedia.org               EOF       since_req= 30.01s down=   1104649B bumps=  0 alpn=http/1.1 tcp=0.005s tls=0.835s
+stream.wikimedia.org               EOF       since_req= 30.01s down=   1111015B bumps=  0 alpn=http/1.1 tcp=0.005s tls=0.847s
+
+-- B. HTTP/1.1 SSE, 4-byte upstream every 25 s --
+stream.wikimedia.org               SURVIVED  since_req= 65.10s down=   2607455B bumps=  2 alpn=http/1.1 tcp=0.005s tls=0.830s
+stream.wikimedia.org               SURVIVED  since_req= 65.00s down=   2364990B bumps=  2 alpn=http/1.1 tcp=0.005s tls=0.844s
+stream.wikimedia.org               SURVIVED  since_req= 65.05s down=   2465284B bumps=  2 alpn=http/1.1 tcp=0.005s tls=0.890s
+
+-- C. HTTP/2, no client PING, only WINDOW_UPDATE on received DATA --
+stream.wikimedia.org   /v2/stream/rec acks-only    45.08s down=  1765488B pings=  0 status=b'200' alpn=h2
+stream.wikimedia.org   /v2/stream/rec acks-only    45.05s down=  1653257B pings=  0 status=b'200' alpn=h2
+stream.wikimedia.org   /v2/stream/rec acks-only    45.00s down=  1657501B pings=  0 status=b'200' alpn=h2
+
+-- D. HTTP/2, client PING every 10 s --
+stream.wikimedia.org   /v2/stream/rec ping-10s     65.13s down=  2936360B pings=  6 status=b'200' alpn=h2
+stream.wikimedia.org   /v2/stream/rec ping-10s     65.06s down=  2821418B pings=  6 status=b'200' alpn=h2
+stream.wikimedia.org   /v2/stream/rec ping-10s     65.02s down=  2486974B pings=  6 status=b'200' alpn=h2
+
+-- E. WebSocket, no client ping --
+ws.postman-echo.com            SURVIVED     45.24s down=       4B client_pings=  0 tls=0.849s
+ws.postman-echo.com            SURVIVED     45.24s down=       4B client_pings=  0 tls=0.842s
+ws.postman-echo.com            SURVIVED     45.24s down=       4B client_pings=  0 tls=0.828s
+
+-- F. WebSocket, client PING every 5 s --
+ws.postman-echo.com            SURVIVED     65.03s down=     132B client_pings= 12 tls=0.822s
+ws.postman-echo.com            SURVIVED     65.92s down=     132B client_pings= 12 tls=0.842s
+ws.postman-echo.com            SURVIVED     65.09s down=     132B client_pings= 12 tls=0.810s
+
+-- G. Cursor 实际接入点 api2.cursor.sh: h2 no-PING / PING 10 s --
+api2.cursor.sh         /              acks-only    30.31s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only    30.40s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only    30.23s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              ping-10s     65.86s down=        0B pings=  6 status=b'200' alpn=h2
+api2.cursor.sh         /              ping-10s     65.75s down=        0B pings=  6 status=b'200' alpn=h2
+api2.cursor.sh         /              ping-10s     65.69s down=        0B pings=  6 status=b'200' alpn=h2
+
+finished 2026-12-04 12:20:38 CST
+log: results/transport-matrix-20261204-115935.log
