@@ -10,7 +10,7 @@
 2. **不是宿主的超时**：宿主 4 个超时（connect/headers/streamIdle/body）实测都是 300 s；宿主二进制里唯一的 30 s 常量是代理分支的 socket timeout。
 3. **HTTP/2 传输层可以活到 300 s**：只要上行持续有字节（h2 的 `WINDOW_UPDATE` 或 `PING`），h2 连接在 `api2.cursor.sh` 上实测 300.35 s / 200 OK。
 4. **但当前宿主没有 HTTP/2**：reqwest 未编译 `http2` feature，插件也没有任何 ABI 能要求 h2 或发 PING。所以要治本，需要宿主侧改动（见 §h2 文档的最小需求）。
-5. **RunPoll 是形状上可行的替代读法**（ServerStreaming + 同一 `BidiRequestId`），但本机没有合法 Cursor 凭据，**未做真实调用**，其「是否重复生成/重复计费」仍属未知。
+5. **RunPoll 实机验证后判定不可用**：它是**控制/保活通道，不是数据通道**——只返回心跳与 KV，正文恒 0 字节；用同一 `request_id` 调用还会**夺走 RunSSE 的正文**（6/6）。路线已终止，详见 [docs/runpoll-poc.md](docs/runpoll-poc.md)。
 
 详见：[transport-architecture.md](docs/transport-architecture.md)（根因与对照矩阵）。
 
@@ -21,7 +21,7 @@
 | [docs/transport-architecture.md](docs/transport-architecture.md) | C-11 根因分析：阈值实验、11 组传输对照矩阵、候选架构判定（**从这里开始读**） |
 | [docs/protocol-research.md](docs/protocol-research.md) | Cursor 协议逆向：Connect/gRPC 形状、BidiAppend 语义、是否存在 WebSocket 对话端点（结论：没有） |
 | [docs/h2-keepalive-feasibility.md](docs/h2-keepalive-feasibility.md) | 「RunSSE + HTTP/2 PING」可行性：宿主是否走 h2、有无 keepalive 开关、最小宿主功能需求 |
-| [docs/runpoll-poc.md](docs/runpoll-poc.md) | RunPoll 替代路径：协议事实、九问逐条回答、待验证清单 |
+| [docs/runpoll-poc.md](docs/runpoll-poc.md) | RunPoll 替代路径：协议事实 + **实机验证结论（控制通道，不可替代 RunSSE）** |
 | [docs/loon-egress.md](docs/loon-egress.md) | Loon 隧道扩展的静态反汇编 + 运行期取样：30 s 常量归属、谁在关连接、能否配置 |
 | [probes/probe_h1_silent.py](probes/probe_h1_silent.py) | HTTP/1.1 静默探针（记录被切时间、下行字节、EOF/RST） |
 | [probes/probe_h2_silent.py](probes/probe_h2_silent.py) | HTTP/2 静默探针（可开关 PING，记录 `since_req`/conn_age/窗口更新） |
@@ -49,4 +49,5 @@ python3 probes/runpoll_scan.py                  # 读本机 cursor-agent bundle�
 ## 边界
 
 - 这些探针是**实验代码**，不是插件代码，也不代表插件行为；插件源码在本轮调查中一行未改。
-- 未做过的实验一律写「未验证」，包括：RunPoll 真实调用、宿主开启 h2 后的 RunSSE 长流、官方 Cursor 客户端对照（需人工登录）。不把推断写成实测。
+- 未做过的实验一律写「未验证」，包括：宿主开启 h2 后的 RunSSE 长流、官方 Cursor 客户端对照（需人工登录）。不把推断写成实测。
+- RunPoll 已在隔离的 `experiment/runpoll` worktree（版本 0.2.6）里完成实机验证，复用宿主已授权账号，全程不打印不落盘任何凭据；实验结束后宿主已恢复 v0.2.5 与 `maxStreamContinues=2`。
