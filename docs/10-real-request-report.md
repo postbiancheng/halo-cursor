@@ -433,3 +433,35 @@ SMOKE PASS
 ### 取消与结束帧
 
 由 `tests/forward-wasm.mjs` 的两个新用例确定性覆盖（真实上游无法按需在指定时刻注入取消）：宿主写 499 与上游读 499 两种形态都不交付扣留正文、不发结束帧；失败路径交付扣留的尾字节；命中停止序列只收尾一次且不续接。
+
+## 0.2.5 发布记录（2026-12-04 09:52–09:57）
+
+| 项 | 值 |
+| --- | --- |
+| tag | `v0.2.5`（annotated，指向 `2236e95`） |
+| 提交 | `544c1ae` 修复五类边界缺陷，`2236e95` 记录文档 |
+| Release | https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.5 |
+| 发布方式 | **由远程 CI 自动完成**（0.2.4 是本地手工发布，因为当时 GitHub 未投递事件） |
+| CI run | `47247205634`（release，push tag）：`check / test` 54 s + `release` 33 s，全部 success |
+| 发布产物 ZIP | `agent2api-wasm-halo-cursor-0.2.5.zip`，239 223 B，SHA256 `215979a243ffe24c9661120d682bfeff6b3db1dd51e86693b64aeb2ed9b742ef` |
+| build-info | `git_commit=2236e950…`、`worktree=clean`、`wasm_sha256=e55465ab…` |
+
+### 本地构建与 CI 构建的哈希差异
+
+本地 `./scripts/pack.sh` 产物 SHA256 为 `5076f8cc…`（238 335 B，`wasm_sha256=18e815d0…`），与 CI 产物的 `215979a2…` 不同。原因是两者在不同主机上编译：本地是 `aarch64-apple-darwin`，CI 是 `x86_64-unknown-linux`，`scripts/pack.sh:35-38` 的注释已写明「跨平台哈希仍会不同，因为 wasm 字节本身在不同 toolchain target 之间就有差异」。**已发布的包以 CI 产物为准**，它自身的 `.sha256` 与 ZIP 一致（下载回来重算相符）。
+
+### 已发布产物的实机验证
+
+从 Release 下载 ZIP 后重新安装到宿主（`POST /api/plugins/install`，`packB64` + `fileName`），再跑完整验证，确认发布出去的那份二进制本身可用，而不是只验证本地构建：
+
+| 验证 | 结果 |
+| --- | --- |
+| 安装 | 200，`/api/plugins` 显示 `version=0.2.5`、`startup.phase=ready`（attempt 11） |
+| 冒烟 `smoke-local.sh` | **SMOKE PASS**：52 模型含 auto、usage 可用、短对话 TTFT 2.80 s 且 `attempts=1`、续接段 58.1 s / 1 308 增量 / 4 870 字符、`attempts=3 continues=2`、`endReason=end_frame`、心跳 12 次 |
+| 真实工具调用 | 11 通过 / 0 失败 / 1 跳过（跳过项需注入批内断流，由集成测试覆盖） |
+| stop 截断 | 拼接所有 `delta.content` 得 `"1\n2\n…9\n"`（18 字符），不含 `10`，`finish_reason=stop`，`[DONE]` 恰好 1 个 |
+| stop 上限拒绝 | 17 个标记 → 400「最多支持 16 个」；`[7, "END"]` → 400「数组中的非字符串元素无法作为停止序列」 |
+
+### 结论
+
+0.2.5 的五类修复在**发布出去的 CI 构建**上复验通过；远程 CI 从构建、单测、集成测试到发布一条龙走完，0.2.4 遗留的「远程 CI 未验证」不再存在。
