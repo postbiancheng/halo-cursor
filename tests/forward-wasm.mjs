@@ -560,6 +560,25 @@ test("oversized requests and attachments fail before any outbound network call",
   }
 })
 
+test("a constraint the plugin cannot keep is refused instead of quietly narrowed", () => {
+  // Requirement 5: two fields promise a shape the plugin cannot deliver. A
+  // caller that indexes choices[1], or trusts a validated tool-argument
+  // schema, would silently get a different contract, so these are 400s.
+  for (const [body, pattern] of [
+    [{response_format: {type: "json_schema", json_schema: {name: "r", strict: true, schema: {type: "object"}}}}, /strict/],
+    [{n: 2}, /n > 1/],
+    [{logprobs: true}, /logprobs/],
+    [{logprobs: true, top_logprobs: 3}, /logprobs/],
+  ]) {
+    const run = hostRun({attempts: [], body})
+    assert.equal(run.output.error.status, 400)
+    assert.equal(run.output.error.code, "cursor_request_invalid")
+    assert.match(run.output.error.message, pattern)
+    assert.equal(run.attempts, 0)
+    assert.ok(!run.calls.includes("stream.head"))
+  }
+})
+
 test("account and upstream auth failures retain their status before opening a stream", () => {
   const account = hostRun({accountError: {status: 401, message: "account expired"}})
   assert.equal(account.output.error.status, 401)
@@ -1388,11 +1407,35 @@ test("a parameter the plugin cannot honour is disclosed instead of silently igno
   const notice = run.frames.find((f) => f.notice)
   assert.ok(notice, "the first frame must disclose the unsupported parameter")
   assert.match(notice.notice, /max_tokens/)
-  assert.match(notice.notice, /stop/)
+  // §5: stop is now honoured by output-side truncation, so it is recorded as a
+  // downgrade rather than announced as a correctness hazard. Saying "stop is
+  // ignored" here would be the false claim, in the opposite direction.
+  assert.doesNotMatch(notice.notice, /stop/)
   // The value itself is never echoed: a stop sequence can be a prompt fragment.
   assert.equal(run.raw.includes("SECRET-STOP-SEQUENCE"), false)
   const record = run.diagnostics
   assert.deepEqual(record.unsupportedParams.sort(), ["max_tokens", "stop"])
+})
+
+test("a stop sequence truncates the reply instead of being ignored", () => {
+  // §5: the upstream has no stop support, so the plugin applies the marker
+  // itself. The caller must see a reply cut at the marker and a normal
+  // finish_reason, never the bytes that follow it.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stop: ["END"],
+    },
+    attempts: [{chunks: [content("hello EN"), content("D world"), end()]}],
+  })
+  assert.equal(run.done, true)
+  assert.deepEqual(
+    run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    ["hello "],
+  )
+  assert.equal(run.frames.at(-1).choices[0].finish_reason, "stop")
+  assert.equal(run.raw.includes("world"), false)
 })
 
 test("a sampling parameter is recorded without spamming the caller", () => {

@@ -14,7 +14,7 @@ use super::{
         partial_stream_error, with_note, AttemptEnd,
     },
     request::{conversation_blobs, conversation_id, model_params, RunContext},
-    resume,
+    resume, stop,
     stream::{
         AttemptState, ConversationState, EndDecision, RecoveryState, StreamEnd, Timeouts,
         ToolCallState, UsageState,
@@ -117,6 +117,13 @@ struct StreamOut<'a> {
     /// not in the catalog"). OpenAI clients ignore unknown keys, so it is
     /// observable without changing the shape of `choices`.
     notice: Option<String>,
+    /// Output-side stop sequences. The upstream RunSSE protocol has no stop
+    /// support, so the plugin applies the caller's markers itself as the reply
+    /// passes through. Inactive when the caller set none.
+    stop: stop::StopFilter,
+    /// Set once \u0060stop\u0060 matched. The reply is truncated at the marker, so
+    /// every later delta must be discarded rather than delivered.
+    stopped: bool,
     /// `stream_options.include_usage` as the caller set it. `None` means the
     /// caller did not say, in which case usage keeps being attached to the final
     /// chunk (the pre-0.2.3 behaviour, so no existing client changes).
@@ -139,17 +146,17 @@ impl StreamOut<'_> {
         let mut visible = false;
         let mut held = false;
         if let Some(text) = delta["content"].as_str() {
+            let had_text = !text.is_empty();
             let text = self.trim_resume(text, now);
+            let text = self.trim_stop(&text);
             if text.is_empty() {
-                // Either the delta carried no text at all, or the resume filter
+                // Either the delta carried no text at all, or one of the filters
                 // is still deciding. Either way there is nothing to emit, and an
                 // empty content frame would only add noise to the stream.
-                held = !delta["content"].as_str().unwrap_or("").is_empty();
+                held = had_text;
                 delta["content"] = Value::Null;
             } else {
-                if text.len() != delta["content"].as_str().unwrap_or("").len() {
-                    delta["content"] = json!(text);
-                }
+                delta["content"] = json!(text);
                 self.conversation.text.push_str(&text);
                 visible = true;
             }
@@ -199,6 +206,25 @@ impl StreamOut<'_> {
         out
     }
 
+    /// Routes one content chunk through the caller stop sequences.
+    ///
+    /// Once a marker matches, the reply is truncated there and everything after
+    /// it is discarded: that is what \u0060stop\u0060 means to an OpenAI caller, and
+    /// returning the rest would be worse than not supporting it at all.
+    fn trim_stop(&mut self, text: &str) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        if !self.stop.is_active() {
+            return text.to_string();
+        }
+        let out = self.stop.push(text);
+        if self.stop.stopped() {
+            self.stopped = true;
+        }
+        out
+    }
+
     /// Move whatever the current filter has discarded into the running total.
     /// Called after every push and again right before the filter is replaced, so
     /// a continuation never loses the count of the filter it retires.
@@ -217,6 +243,46 @@ impl StreamOut<'_> {
         self.resume_dropped
     }
 
+    /// Forces the resume filter to a verdict and delivers whatever it was still
+    /// holding.
+    ///
+    /// The filter holds bytes while it is deciding whether they repeat the tail
+    /// of an earlier continuation, and those bytes are in neither the transcript
+    /// nor the caller's stream. Any path that ends the filter - a finished
+    /// attempt, or a continuation about to replace it - has to settle it first:
+    /// settling can drop a confirmed repeat but never drops unique text, so
+    /// waiting for a later delta is only useful while there still is one.
+    fn settle_resume(&mut self) -> Result<String> {
+        let released = self.resume.flush();
+        self.fold_resume_dropped();
+        let released = self.trim_stop(&released);
+        if !released.is_empty() {
+            self.conversation.text.push_str(&released);
+            self.emit(json!({ "content": released }), Value::Null, None)?;
+        }
+        Ok(released)
+    }
+
+    /// True once a caller stop sequence matched and the reply was truncated.
+    fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Releases whatever the stop filter was still holding at the end of the
+    /// generation. A filter that already matched holds nothing, so this only
+    /// delivers a real tail; it never resurrects text from after a marker.
+    fn settle_stop(&mut self) -> Result<()> {
+        if self.stopped || !self.stop.is_active() {
+            return Ok(());
+        }
+        let released = self.stop.flush();
+        if !released.is_empty() {
+            self.conversation.text.push_str(&released);
+            self.emit(json!({ "content": released }), Value::Null, None)?;
+        }
+        Ok(())
+    }
+
     fn record_usage(&mut self, usage: Option<UsageState>) {
         if let Some(usage) = usage {
             self.usage.add(&usage);
@@ -227,12 +293,8 @@ impl StreamOut<'_> {
         // The attempt is over, so any text the resume filter was still holding
         // has to be released now: holding it past the end of the stream would
         // drop real output. A qualifying repeat is still removed here.
-        let released = self.resume.flush();
-        self.fold_resume_dropped();
-        if !released.is_empty() {
-            self.conversation.text.push_str(&released);
-            self.emit(json!({"content": released}), Value::Null, None)?;
-        }
+        self.settle_resume()?;
+        self.settle_stop()?;
         self.record_usage(usage);
         let payload = self.usage.openai();
         if self.include_usage == Some(false) {
@@ -268,6 +330,27 @@ impl StreamOut<'_> {
         }
         sdk::stream_event(&frame)
     }
+}
+
+/// The caller stop sequences, in either accepted OpenAI shape: one string or a
+/// list of strings. Empty markers are dropped because they would match
+/// everywhere, and a marker the caller did not set is never invented.
+fn stop_sequences(body: &Value) -> Vec<String> {
+    let raw = &body["stop"];
+    let mut out = Vec::new();
+    match raw {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out.retain(|text| !text.is_empty());
+    out
 }
 
 fn is_heartbeat(messages: &[Field]) -> bool {
@@ -324,6 +407,45 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             ),
         )
         .with_code(codes::PLUGIN_RESOURCE_LIMIT));
+    }
+    // §5: three requests promise a reply shape the plugin cannot deliver, so they
+    // are refused rather than quietly narrowed. The dividing line is whether the
+    // caller's own code would read a field OpenAI guarantees but this plugin
+    // leaves absent or different; parameters that only change style are
+    // reported in the notice and diagnostics instead (see src/protocol.rs).
+    //
+    // \u0060json_schema.strict: true\u0060 is the one OpenAI field where the caller
+    // explicitly declares that the reply must be schema-validated. The plugin
+    // cannot validate or repair a schema, so accepting it would hand back a
+    // reply that silently violates a guarantee the caller relied on. This is
+    // narrower than rejecting every \u0060response_format\u0060: a plain \u0060json_object\u0060
+    // request still runs, and continuation is already disabled for it so a
+    // truncated document is never stitched together.
+    if body.pointer("/response_format/json_schema/strict") == Some(&Value::Bool(true)) {
+        return Err(Error::http(
+            400,
+            "Halo Cursor 无法保证 response_format.json_schema.strict 输出的结构合法性；请去掉 strict 或改由调用方校验",
+        )
+        .with_code(codes::REQUEST_INVALID));
+    }
+    // One generation is one choice; fanning it out would mean inventing content,
+    // and a caller that indexes choices[1] would silently read nothing.
+    if body["n"].as_u64().is_some_and(|n| n > 1) {
+        return Err(Error::http(
+            400,
+            "Halo Cursor 每次生成只返回 1 个 choice，无法满足 n > 1；请改为多次请求",
+        )
+        .with_code(codes::REQUEST_INVALID));
+    }
+    // The upstream reports no token probabilities. Returning a reply without a
+    // field the caller asked for is the same silent shape change as n > 1.
+    if body["logprobs"] == Value::Bool(true) || body["top_logprobs"].as_u64().is_some_and(|n| n > 0)
+    {
+        return Err(Error::http(
+            400,
+            "Halo Cursor 不返回 token 概率，无法满足 logprobs；请去掉 logprobs 与 top_logprobs",
+        )
+        .with_code(codes::REQUEST_INVALID));
     }
     let tools = if body["tool_choice"] == "none" {
         Vec::new()
@@ -399,6 +521,8 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             (Some(one), None) | (None, Some(one)) => Some(one),
             (None, None) => None,
         },
+        stop: stop::StopFilter::new(stop_sequences(&body)),
+        stopped: false,
         include_usage,
     };
     let mut context = RunContext::new(messages, &tools);
@@ -467,6 +591,35 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 diag: &mut *diag,
             },
         );
+        // Requirement 6.5: the duplicate filter holds bytes while it decides
+        // whether they repeat an earlier tail, and those bytes are in neither
+        // the transcript nor the caller stream. Settle it as soon as the attempt
+        // ends, whatever the verdict: only the finished and continuing paths
+        // used to flush it, so a failed attempt silently dropped up to one
+        // window of real text. A cancelled request is the one exception - the
+        // caller asked to stop, so nothing further is written to it.
+        let cancelled = matches!(&result, Err(error) if error.status == Some(499));
+        if !cancelled {
+            out.settle_resume()?;
+        }
+        // Requirement 3 (no-progress gate): a continuation exists to make the
+        // reply longer. When one delivers no new visible byte, the loop is
+        // repeating the same request for the same empty answer, so the fact is
+        // counted and two in a row end the generation early. The test is
+        // *whether* something new appeared, never how much: a short but real
+        // continuation resets the counter, so a slow answer is never cut for
+        // being slow. Only continuation attempts are counted - the first attempt
+        // is the caller request itself, not recovery.
+        let delivered = out.conversation.text.len() > text_before
+            || out.conversation.reasoning.len() > reasoning_before;
+        if recovery.continues > 0 {
+            if delivered {
+                recovery.stalled = 0;
+            } else {
+                recovery.stalled = recovery.stalled.saturating_add(1);
+            }
+        }
+        diag.stalled_continues = recovery.stalled;
         diag.head_sent = out.head_sent;
         diag.head_ms = out.head_ms;
         diag.first_text_ms = out.first_text_ms;
@@ -607,6 +760,8 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                         max_mode_note.as_deref(),
                     ));
                 }
+                // The filter was already settled when this attempt ended, so
+                // nothing it held can be lost by the replacement below.
                 // Requirement 4.5: only the text produced since the last
                 // checkpoint is folded back, so repeated continuations cannot
                 // duplicate the transcript quadratically.
@@ -1044,6 +1199,19 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
                                         } else {
                                             json!({"reasoning_content":text})
                                         })?;
+                                        if out.stopped() {
+                                            // A stop sequence matched, so the reply is
+                                            // already truncated. Reading on would only
+                                            // pull bytes the caller asked never to see.
+                                            // The reply stopped because a marker
+                                            // matched, but if tool calls were already
+                                            // sent the caller is still waiting on them,
+                                            // so the reason has to say so.
+                                            let tools = out.conversation.tools_started;
+                                            out.finish(tools, usage.take())?;
+                                            diag.resume_dropped_bytes = out.resume_dropped();
+                                            return Ok(AttemptEnd::Finished);
+                                        }
                                     }
                                 }
                                 f::UPDATE_TOOL_STARTED
@@ -1153,6 +1321,22 @@ mod tests {
         let error = parse_args(r#"{"a":"#).unwrap_err();
         assert_eq!(error.status, Some(400));
         assert_eq!(error.code.as_deref(), Some(codes::INVALID_TOOL_ARGS));
+    }
+
+    #[test]
+    fn stop_sequences_accept_both_openai_shapes_and_drop_empty_markers() {
+        // An empty marker matches everywhere and would truncate the reply at the
+        // first byte, so it can never be honoured.
+        assert_eq!(stop_sequences(&json!({"stop": "END"})), vec!["END"]);
+        assert_eq!(
+            stop_sequences(&json!({"stop": ["END", "STOP", ""]})),
+            vec!["END", "STOP"]
+        );
+        assert!(stop_sequences(&json!({})).is_empty());
+        assert!(stop_sequences(&json!({"stop": null})).is_empty());
+        assert!(stop_sequences(&json!({"stop": []})).is_empty());
+        // A non-string element is ignored rather than turned into a marker.
+        assert_eq!(stop_sequences(&json!({"stop": [7, "END"]})), vec!["END"]);
     }
 
     #[test]

@@ -112,6 +112,13 @@ pub(crate) fn upstream_call_id(exposed: &str) -> String {
     let Some(rest) = exposed.strip_prefix(CALL_ID_ESCAPE) else {
         return exposed.to_string();
     };
+    // expose_call_id never emits a bare marker (an empty id stays empty), so a
+    // marker with nothing behind it is a caller invention and must not decode
+    // into the empty id: hex::decode("") is Ok(vec![]), which would silently
+    // turn a made-up id into a different one.
+    if rest.is_empty() {
+        return exposed.to_string();
+    }
     match hex::decode(rest)
         .ok()
         .and_then(|raw| String::from_utf8(raw).ok())
@@ -444,5 +451,123 @@ mod tests {
     #[test]
     fn an_empty_upstream_id_stays_empty_so_the_fallback_applies() {
         assert_eq!(expose_call_id(""), "");
+    }
+
+    // Requirement 1: the marker must never collide with an id that travels
+    // unescaped, otherwise two different upstream ids would reach the caller as
+    // the same string and a tool result would be matched to the wrong call.
+    #[test]
+    fn the_marker_prefix_never_collides_with_a_passthrough_id() {
+        for raw in [
+            "call_1",
+            "toolu_bdrk_01LUtcKP41ZGCMSCXQx3EZtk",
+            "0_tool_8c9c42b9-91a4",
+            "call_halo_id_abc",
+            "HALO_ID_abc",
+            "halo_id",
+            "616263",
+        ] {
+            let exposed = expose_call_id(raw);
+            assert_eq!(exposed, raw, "a safe id must pass through unchanged");
+            assert_eq!(upstream_call_id(&exposed), raw);
+        }
+        // A raw id that does start with the marker is escaped, so the escaped
+        // form of an unsafe id can never equal a passthrough id.
+        let escaped = expose_call_id("halo_id_616263");
+        assert!(escaped.starts_with("halo_id_"));
+        assert_ne!(escaped, "halo_id_616263");
+        assert_eq!(upstream_call_id(&escaped), "halo_id_616263");
+        assert_eq!(upstream_call_id("halo_id_616263"), "abc");
+    }
+
+    #[test]
+    fn invalid_or_odd_hex_after_the_marker_is_left_alone() {
+        // A caller that invents an id in our namespace must not be silently
+        // rewritten into something the upstream never issued.
+        for value in [
+            "halo_id_abc",
+            "halo_id_zz",
+            "halo_id_",
+            "halo_id_61 62",
+            "halo_id_\u{4e2d}\u{6587}",
+        ] {
+            assert_eq!(upstream_call_id(value), value, "{value}");
+        }
+        // Valid hex does decode, in either case.
+        assert_eq!(upstream_call_id("halo_id_616263"), "abc");
+        let upper = "halo_id_616263"
+            .to_uppercase()
+            .replace("HALO_ID_", "halo_id_");
+        assert_eq!(upstream_call_id(&upper), "abc");
+    }
+
+    #[test]
+    fn non_ascii_and_control_characters_survive_the_round_trip() {
+        for raw in [
+            "call_\u{4e2d}\u{6587}",
+            "\u{4e2d}\u{6587}",
+            "call_emoji_\u{1f600}",
+            "call_with\ttab",
+            "call_with\rcr",
+            "call_with space",
+            r#"call_with"quote"#,
+            r"call_with\backslash",
+            "call_\u{2028}line_separator",
+            "call_\u{0}nul",
+            "call_\u{7f}del",
+        ] {
+            let exposed = expose_call_id(raw);
+            assert!(
+                exposed.chars().all(|c| c.is_ascii_graphic()),
+                "{exposed:?} must be printable ascii"
+            );
+            assert_eq!(upstream_call_id(&exposed), raw, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_id_still_round_trips() {
+        let mut raw = String::from("call_");
+        raw.push_str(&"a".repeat(4096));
+        raw.push('\n');
+        raw.push_str(&"b".repeat(4096));
+        let exposed = expose_call_id(&raw);
+        assert_eq!(exposed.len(), "halo_id_".len() + raw.len() * 2);
+        assert_eq!(upstream_call_id(&exposed), raw);
+    }
+
+    #[test]
+    fn distinct_ids_never_collapse_into_one() {
+        let raws = [
+            "call_1",
+            "call_2",
+            "call_1\nfc_1",
+            "call_1__fc_1",
+            "halo_id_63616c6c5f31",
+            "call_1 ",
+            "call_\u{4e2d}",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in raws {
+            let exposed = expose_call_id(raw);
+            assert!(
+                seen.insert(exposed.clone()),
+                "{raw:?} collided with an earlier id"
+            );
+            assert_eq!(upstream_call_id(&exposed), raw);
+        }
+        assert_eq!(seen.len(), raws.len());
+    }
+
+    #[test]
+    fn the_round_trip_is_stable_when_repeated() {
+        // A client may hand the id back more than once (assistant message plus
+        // the tool result); re-exposing what we decoded must be idempotent.
+        for raw in ["call_1", "call_a\nfc_b", "halo_id_abcd", ""] {
+            let exposed = expose_call_id(raw);
+            let decoded = upstream_call_id(&exposed);
+            assert_eq!(decoded, raw);
+            assert_eq!(expose_call_id(&decoded), exposed);
+        }
     }
 }

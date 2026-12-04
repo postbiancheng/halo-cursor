@@ -12,6 +12,7 @@ mod protocol;
 mod recovery;
 mod request;
 mod resume;
+mod stop;
 mod stream;
 mod tools;
 mod usage;

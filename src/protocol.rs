@@ -41,18 +41,32 @@ pub fn unsupported(body: &Value) -> Vec<Unsupported> {
     let mut out = Vec::new();
     let present = |key: &str| body.get(key).is_some_and(|value| !value.is_null());
 
-    if present("max_tokens") || present("max_completion_tokens") {
+    if present("max_tokens") {
         out.push(Unsupported {
             name: "max_tokens",
             affects_correctness: true,
             detail: "上游不提供输出长度上限，回复不会被截断在该值上",
         });
     }
+    // Reported under the name the caller actually wrote: a caller told that
+    // "max_tokens" was dropped cannot find the field it set in its own request.
+    if present("max_completion_tokens") {
+        out.push(Unsupported {
+            name: "max_completion_tokens",
+            affects_correctness: true,
+            detail: "上游不提供输出长度上限，回复不会被截断在该值上",
+        });
+    }
     if present("stop") && body["stop"] != Value::Null {
+        // Partially supported: the upstream has no stop support, but the plugin
+        // applies the markers itself as the reply passes through, so the caller
+        // does get a truncated reply and a normal \u0060finish_reason: "stop"\u0060.
+        // What it cannot do is stop the upstream billing or token use at the
+        // marker, so this is reported without claiming the cost is bounded.
         out.push(Unsupported {
             name: "stop",
-            affects_correctness: true,
-            detail: "上游不支持停止序列，回复不会在该字符串处终止",
+            affects_correctness: false,
+            detail: "停止序列由本插件在输出侧截断实现，回复会在该字符串处终止；但上游仍会继续生成到结束，token 用量不会在截断处停止",
         });
     }
     if present("temperature") || present("top_p") {
@@ -130,6 +144,34 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "max_tokens");
         assert!(found[0].affects_correctness);
+    }
+
+    #[test]
+    fn each_length_limit_is_reported_under_the_name_the_caller_used() {
+        // §5: a caller told that "max_tokens" was dropped, when it sent
+        // "max_completion_tokens", cannot find the field in its own request.
+        let newer = unsupported(&json!({"max_completion_tokens": 100}));
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].name, "max_completion_tokens");
+
+        let both = unsupported(&json!({"max_tokens": 100, "max_completion_tokens": 100}));
+        let names: Vec<&str> = both.iter().map(|item| item.name).collect();
+        assert_eq!(names, vec!["max_tokens", "max_completion_tokens"]);
+    }
+
+    #[test]
+    fn a_stop_sequence_is_partially_supported_by_output_side_truncation() {
+        // §5: the plugin does honour the markers itself, so a stop request is no
+        // longer a correctness hazard; what it cannot do is end upstream billing
+        // at the marker, and the detail has to say so plainly.
+        let found = unsupported(&json!({"stop": ["END"]}));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "stop");
+        assert!(!found[0].affects_correctness);
+        assert!(found[0].detail.contains("截断"));
+        assert!(found[0].detail.contains("token"));
+        // An explicit null is not a stop request.
+        assert!(unsupported(&json!({"stop": null})).is_empty());
     }
 
     #[test]

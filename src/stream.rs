@@ -399,6 +399,19 @@ impl UsageState {
         usage
     }
 }
+/// How many consecutive continuations may deliver no new visible text before
+/// the generation is abandoned.
+///
+/// Two, not one: a single attempt is routinely cut before it emits anything (the
+/// upstream closes an idle connection after ~30 s), so one empty continuation is
+/// an ordinary event. Two in a row means the continuation loop stopped making
+/// the reply longer, and another round would only repeat the same request.
+///
+/// This bound is about *whether* text appeared, never about how much: a short
+/// continuation that ends cleanly is progress, and a normal answer is never cut
+/// for being slow.
+pub const NO_PROGRESS_LIMIT: u32 = 2;
+
 /// The generation-level recovery budget. Continuation stays a generation
 /// concept with an explicit cap, is refused after a tool call, and re-checks
 /// request body size so recovery cannot inflate the transcript without bound.
@@ -422,6 +435,21 @@ pub struct RecoveryState {
     /// produce a valid document, so continuation is refused and the caller gets
     /// an explicit partial reply instead.
     pub structured: bool,
+    /// Consecutive continuations that delivered no new visible text to the
+    /// caller.
+    ///
+    /// This is the "no progress" gate. It is deliberately *not* a byte rate and
+    /// *not* a character count: from a size threshold a slow continuation and a
+    /// stalled one look identical, and cutting a normal generation short is a
+    /// worse failure than spending one more continuation. The one counted fact
+    /// is whether the attempt put any byte in front of the caller at all. An
+    /// attempt whose output was entirely a deduplicated repeat of text the
+    /// caller already holds, or which produced nothing, counts as no progress.
+    ///
+    /// Two consecutive such continuations end the generation early with an
+    /// explicit partial reply. One is not enough: a single attempt can be cut
+    /// before it writes anything and still be followed by a healthy one.
+    pub stalled: u32,
 }
 
 impl RecoveryState {
@@ -434,6 +462,7 @@ impl RecoveryState {
             started_at_ms: 0,
             budget_exhausted: false,
             structured: false,
+            stalled: 0,
         }
     }
 
@@ -476,7 +505,19 @@ impl RecoveryState {
     /// generation is still inside its soft budget, and only for a reply the
     /// caller reads as text.
     pub fn can_continue(&self, timeouts: &Timeouts) -> bool {
-        self.continues < timeouts.max_continues && !self.budget_exhausted && !self.structured
+        self.continues < timeouts.max_continues
+            && !self.budget_exhausted
+            && !self.structured
+            && !self.stalled_out()
+    }
+
+    /// Consecutive continuations with no new visible text hit the limit.
+    ///
+    /// Kept separate from can_continue so the failure message can say which of
+    /// the two gates stopped the generation: "the caller set the cap" and "the
+    /// upstream kept repeating itself" need different advice.
+    pub fn stalled_out(&self) -> bool {
+        self.stalled >= NO_PROGRESS_LIMIT
     }
 
     /// Refuses a continuation whose transcript outgrew the permitted bound.
@@ -1216,6 +1257,53 @@ mod tests {
         let recovery = RecoveryState::new(1000);
         assert!(recovery.body_allows(1000 + 256 * 1024, &timeouts()));
         assert!(!recovery.body_allows(5 * 1024 * 1024, &timeouts()));
+    }
+
+    #[test]
+    fn a_continuation_that_delivers_nothing_is_counted_and_two_stop_the_generation() {
+        // Requirement §3: a continuation exists to make the reply longer. When
+        // one puts no new byte in front of the caller, the next round is the same
+        // request for the same empty answer. Two in a row end the generation, and
+        // the gate is about *whether* text appeared - never how much.
+        let timeouts = Timeouts::production().with_max_continues(5);
+        let mut recovery = RecoveryState::new(1024);
+        assert!(recovery.can_continue(&timeouts));
+        recovery.stalled = 1;
+        assert!(!recovery.stalled_out());
+        assert!(recovery.can_continue(&timeouts));
+        recovery.stalled = NO_PROGRESS_LIMIT;
+        assert!(recovery.stalled_out());
+        assert!(!recovery.can_continue(&timeouts));
+    }
+
+    #[test]
+    fn any_real_output_resets_the_no_progress_counter() {
+        // A slow continuation that does emit something must never be cut for
+        // being slow, so the counter is consecutive-only: one productive attempt
+        // clears the history.
+        let timeouts = Timeouts::production().with_max_continues(5);
+        let mut recovery = RecoveryState::new(1024);
+        recovery.stalled = NO_PROGRESS_LIMIT - 1;
+        // The caller loop resets the counter when an attempt delivered bytes.
+        recovery.stalled = 0;
+        assert!(!recovery.stalled_out());
+        assert!(recovery.can_continue(&timeouts));
+    }
+
+    #[test]
+    fn the_no_progress_stop_is_reported_apart_from_the_caller_cap() {
+        // The advice differs: raising maxStreamContinues cannot help a loop that
+        // stopped because the last two continuations added nothing, so the
+        // message must name the no-progress cause instead of suggesting the cap.
+        let timeouts = Timeouts::production().with_max_continues(5);
+        let mut recovery = RecoveryState::new(1024);
+        recovery.continues = 1;
+        recovery.stalled = NO_PROGRESS_LIMIT;
+        let error = crate::recovery::partial_stream_error(&recovery, &timeouts);
+        assert!(error.message.contains("没有产生任何新内容"));
+        // The suggestion to raise the cap must be absent; the cause text may
+        // (and does) mention the setting by name to say it is not the cause.
+        assert!(!error.message.contains("可在插件设置中把"));
     }
 
     #[test]

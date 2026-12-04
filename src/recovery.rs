@@ -86,6 +86,17 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     // needs more continuations than the historical default. When the budget is
     // what stopped the reply, say which setting raises it: a caller that only
     // sees "已续写 2 次" cannot tell whether the plugin gave up too early.
+    // The no-progress gate and the caller cap are different stops and need
+    // different advice: "raise maxStreamContinues" is useless when the loop
+    // stopped because the last two continuations added nothing.
+    let stalled = if recovery.stalled_out() {
+        format!(
+            "；连续 {} 次续写没有产生任何新内容，已提前结束（继续续写只会重复同一段输出，与 maxStreamContinues 上限无关）",
+            recovery.stalled
+        )
+    } else {
+        String::new()
+    };
     let advice = if !recovery.budget_exhausted && recovery.continues >= timeouts.max_continues {
         format!(
             "；上游每条约 30 秒结束一次连接，长回复需要更多续接，可在插件设置中把 maxStreamContinues 调到上限 {} 后重试",
@@ -97,7 +108,7 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     Error::http(
         502,
         format!(
-            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}{budget}{advice}",
+            "Cursor 流已输出后中断：已续写 {} 次（配置上限 {} 次）{detail}{budget}{stalled}{advice}",
             recovery.continues, timeouts.max_continues
         ),
     )

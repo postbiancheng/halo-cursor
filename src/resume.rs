@@ -476,4 +476,22 @@ mod tests {
         // The stream ends while the filter is still deciding.
         assert_eq!(filter.flush(), "");
     }
+
+    #[test]
+    fn an_attempt_that_ends_while_holding_counts_the_dropped_bytes() {
+        // Everything the filter holds is, by construction, a prefix of an
+        // already-delivered tail: push() releases whatever diverges. So an
+        // attempt that dies mid-decision loses no unique text. What it did lose
+        // was the accounting: the attempt-end path used to discard the held
+        // buffer without settling it, so the report under-counted what the
+        // filter removed. Settling first makes the counter agree with the bytes
+        // that never reached the caller.
+        let mut filter = resumed("the quick brown fox jumps over the lazy dog");
+        assert_eq!(filter.push("the quick brown", 0), "");
+        assert_eq!(filter.dropped(), 0);
+        let released = filter.flush();
+        assert_eq!(released, "");
+        assert_eq!(filter.dropped(), "the quick brown".len());
+        assert!(!filter.is_active());
+    }
 }

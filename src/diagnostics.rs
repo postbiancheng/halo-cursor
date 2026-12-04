@@ -41,7 +41,9 @@ const RING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// inject an arbitrary string into a later report.
 const SUPPORTED_NAMES: &[&str] = &[
     "max_tokens",
+    "max_completion_tokens",
     "stop",
+    "response_format",
     "temperature",
     "parallel_tool_calls",
     "tool_choice",
@@ -109,6 +111,11 @@ pub struct Record {
     /// only: a record travels on the caller's own stream, so it must never carry
     /// the parameter values (a stop sequence or a prompt fragment would leak).
     pub unsupported_params: Vec<&'static str>,
+    /// Trailing continuations that delivered no new visible byte, as counted by
+    /// the no-progress gate. Non-zero explains an early stop; the generation
+    /// also reports how many continuations it opened, so a reader can tell
+    /// "gave up after two empty tries" from "used up the caller's cap".
+    pub stalled_continues: u32,
 }
 
 /// What one upstream attempt did.
@@ -249,6 +256,7 @@ impl Record {
             "replays": self.replays,
             "usageMissing": self.usage_missing,
             "unsupportedParams": self.unsupported_params,
+            "stalledContinues": self.stalled_continues,
             "extraInputTokens": self.extra_tokens().0,
             "extraOutputTokens": self.extra_tokens().1,
             "attemptDetails": self
@@ -290,6 +298,7 @@ impl Record {
             upstream_cuts: value["upstreamCuts"].as_u64().unwrap_or(0) as u32,
             replays: value["replays"].as_u64().unwrap_or(0) as u32,
             usage_missing: value["usageMissing"].as_u64().unwrap_or(0) as u32,
+            stalled_continues: value["stalledContinues"].as_u64().unwrap_or(0) as u32,
             unsupported_params: value["unsupportedParams"]
                 .as_array()
                 .map(|items| {
@@ -400,6 +409,7 @@ mod tests {
             recovery_waits_ms: 750,
             resume_filter: true,
             resume_dropped_bytes: 240,
+            stalled_continues: 1,
             head_ms: Some(120),
             first_text_ms: Some(900),
             last_text_ms: Some(4100),
