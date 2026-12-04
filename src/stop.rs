@@ -73,13 +73,24 @@ impl StopFilter {
             return String::new();
         }
         self.pending.push_str(text);
-        if let Some(at) = self.find() {
-            let head = self.pending[..at].to_string();
-            self.pending.clear();
-            self.stopped = true;
-            return head;
+        match self.earliest() {
+            // A marker is complete here: the reply ends exactly at this offset.
+            Some((at, true)) => {
+                let head = self.pending[..at].to_string();
+                self.pending.clear();
+                self.stopped = true;
+                head
+            }
+            // A marker has begun but is not complete yet. Nothing at or after
+            // this offset may be released, or the caller would see text that a
+            // later delta proves should have been cut.
+            Some((at, false)) => {
+                let head = self.pending[..at].to_string();
+                self.pending = self.pending[at..].to_string();
+                head
+            }
+            None => self.release_safe(),
         }
-        self.release_safe()
     }
 
     /// Releases the held tail because the attempt is ending.
@@ -91,6 +102,8 @@ impl StopFilter {
         if self.stopped {
             return String::new();
         }
+        // The stream is over, so no held prefix can grow into a marker any more:
+        // an incomplete candidate is real text after all.
         if let Some(at) = self.find() {
             let head = self.pending[..at].to_string();
             self.pending.clear();
@@ -100,12 +113,45 @@ impl StopFilter {
         std::mem::take(&mut self.pending)
     }
 
-    /// Offset of the earliest marker in \`pending\`, if any.
+    /// Offset of the earliest marker that has completed, if any.
     fn find(&self) -> Option<usize> {
         self.sequences
             .iter()
             .filter_map(|marker| self.pending.find(marker.as_str()))
             .min()
+    }
+
+    /// The earliest offset at which a marker either completes or has begun.
+    ///
+    /// A shorter marker that completes early must not cut a longer marker that
+    /// began before it and is still being assembled: the caller asked for the
+    /// earliest stop position, and that position is where the long marker
+    /// started. The flag says whether a marker is complete at that offset, so a
+    /// partial candidate is held back instead of released.
+    fn earliest(&self) -> Option<(usize, bool)> {
+        let mut best: Option<(usize, bool)> = None;
+        for marker in &self.sequences {
+            if let Some(at) = self.pending.find(marker.as_str()) {
+                best = Some(match best {
+                    Some((offset, complete)) if offset < at => (offset, complete),
+                    _ => (at, true),
+                });
+            }
+            // An incomplete marker can only sit at the very end of what was
+            // received, and only if that tail is a proper prefix of it.
+            let limit = marker.len().min(self.pending.len() + 1);
+            for length in 1..limit {
+                if !marker.is_char_boundary(length) || !self.pending.ends_with(&marker[..length]) {
+                    continue;
+                }
+                let at = self.pending.len() - length;
+                best = match best {
+                    Some((offset, _)) if offset <= at => best,
+                    _ => Some((at, false)),
+                };
+            }
+        }
+        best
     }
 
     /// Returns everything that cannot be the start of a marker, holding the rest.
@@ -165,10 +211,10 @@ mod tests {
     #[test]
     fn a_marker_split_across_deltas_is_still_found() {
         let mut filter = stop(&["STOP"]);
-        // Only the last three bytes can still become the marker, so "a" is safe
-        // to release immediately and "bST" is held.
-        assert_eq!(filter.push("abST"), "a");
-        assert_eq!(filter.push("OPtail"), "b");
+        // "ST" already begins the marker, so everything before it is safe to
+        // release at once; the candidate itself is held until it completes.
+        assert_eq!(filter.push("abST"), "ab");
+        assert_eq!(filter.push("OPtail"), "");
         assert!(filter.stopped());
     }
 
@@ -221,6 +267,73 @@ mod tests {
         // The stream ends here; the marker never completes, so the held bytes
         // are real text and must be delivered.
         assert_eq!(filter.flush(), "EN");
+        assert!(!filter.stopped());
+    }
+
+    #[test]
+    fn a_shorter_marker_does_not_cut_a_longer_one_that_started_earlier() {
+        // "ABC" completes at offset 4, but "ZZABCYY" started at offset 2 and
+        // is still being assembled. The stop position is 2, so nothing at or
+        // after it may be released yet.
+        let mut filter = stop(&["ABC", "ZZABCYY"]);
+        assert_eq!(filter.push("q ZZABC"), "q ");
+        assert!(!filter.stopped());
+        assert_eq!(filter.push("YY"), "");
+        assert!(filter.stopped());
+    }
+
+    #[test]
+    fn a_partial_candidate_is_abandoned_once_a_delta_disproves_it() {
+        let mut filter = stop(&["STOP", "STOPNOW"]);
+        // "STOP" is complete but "STOPNOW" may still follow, so the whole
+        // candidate is held.
+        assert_eq!(filter.push("x STOP"), "x ");
+        // The "q" proves this was never the long marker, so "STOP" is the
+        // stop position. It begins at the start of what was held, so nothing
+        // before it remains to release.
+        assert_eq!(filter.push("q"), "");
+        assert!(filter.stopped());
+        assert_eq!(filter.push(" more"), "");
+    }
+
+    #[test]
+    fn a_prefix_marker_completing_later_wins_over_the_shorter_one() {
+        let mut filter = stop(&["STOP", "STOPNOW"]);
+        assert_eq!(filter.push("x STOP"), "x ");
+        // Both markers match at offset 0 now; either way the reply ends there.
+        assert_eq!(filter.push("NOW"), "");
+        assert!(filter.stopped());
+    }
+
+    #[test]
+    fn overlapping_markers_never_release_text_before_the_earliest_start() {
+        let mut filter = stop(&["abcd", "cdef", "bc"]);
+        // "bc" completes at offset 1, "abcd" starts at 0 and is incomplete.
+        assert_eq!(filter.push("zabc"), "z");
+        assert_eq!(filter.push("def"), "");
+        assert!(filter.stopped());
+    }
+
+    #[test]
+    fn a_unicode_marker_split_inside_a_character_holds_the_whole_tail() {
+        let mut filter = stop(&["标记", "结束标记"]);
+        // "结束标" is a prefix of the longer marker and starts before the
+        // shorter one can match, so the whole candidate is held.
+        let out = filter.push("正文内容结束标");
+        assert_eq!(out, "正文内容");
+        assert!(!filter.stopped());
+        // The longer marker now completes, so the reply ends where it began.
+        assert_eq!(filter.push("记之后"), "");
+        assert!(filter.stopped());
+    }
+
+    #[test]
+    fn a_unicode_partial_candidate_is_released_byte_exactly_on_flush() {
+        let mut filter = stop(&["结束标记"]);
+        // A tail that is a proper prefix of the marker is held, then released
+        // whole when the stream ends without completing it.
+        assert_eq!(filter.push("正文结束"), "正文");
+        assert_eq!(filter.flush(), "结束");
         assert!(!filter.stopped());
     }
 }

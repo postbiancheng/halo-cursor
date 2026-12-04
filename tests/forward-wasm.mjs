@@ -549,6 +549,135 @@ test("client cancellation stops forwarding and closes the upstream connection", 
   assert.ok(run.calls.includes("http.close"))
 })
 
+test("a cancellation in either shape never delivers the held tail or a closing frame", () => {
+  // Requirement 2/3 (0.2.5): a cancellation reaches the forwarder two ways - the
+  // host failing the next write with 499, and the upstream read reporting 499
+  // which recovery classifies as Fail(CANCELLED). Both must leave the filters
+  // unsettled: the caller stopped reading, so flushing the hold would write
+  // bytes nobody asked for, and a finish_reason for an abandoned reply is noise.
+  const stopBody = {
+    model: "auto",
+    messages: [{role: "user", content: "fixture"}],
+    stop: ["END"],
+  }
+  // Shape 1: the read itself fails with 499 while the stop filter holds " EN".
+  const readCancel = hostRun({
+    body: stopBody,
+    attempts: [{
+      chunks: [content("hello EN")],
+      readError: {status: 499, message: "peer closed on client cancellation"},
+    }],
+  })
+  assert.equal(readCancel.output.error.status, 499)
+  assert.equal(readCancel.attempts, 1)
+  assert.deepEqual(
+    readCancel.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    ["hello "],
+    "the held tail must not be flushed on a read-side cancellation",
+  )
+  assert.equal(
+    readCancel.frames.filter((frame) => frame.choices[0].finish_reason !== null).length,
+    0,
+    "a cancelled reply has no closing frame",
+  )
+
+  // Shape 2: the host rejects the next write with 499. The chunk that would have
+  // carried "hello " is the one that fails, so nothing after the role frame may
+  // appear - neither content nor a close.
+  const writeCancel = hostRun({
+    cancelOnChunk: true,
+    body: stopBody,
+    attempts: [{chunks: [content("hello EN"), end()]}],
+  })
+  assert.equal(writeCancel.output.error.status, 499)
+  assert.deepEqual(
+    writeCancel.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    [],
+  )
+  assert.equal(
+    writeCancel.frames.filter((frame) => frame.choices[0].finish_reason !== null).length,
+    0,
+  )
+})
+
+test("a failed generation delivers the tail the stop filter was holding", () => {
+  // Requirement 2 (0.2.5): the stop filter withholds up to one marker length of
+  // real text while it decides. A failure ends the reply but must not also eat
+  // that text: the caller already has "hello ", and " EN" is what the upstream
+  // actually wrote before the connection died.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stop: ["END"],
+    },
+    attempts: [{
+      chunks: [content("hello EN")],
+      readError: {status: 502, message: "upstream boom"},
+    }],
+  })
+  assert.equal(run.done, false)
+  // A transport error is reported as itself, not rewritten into a partial-stream
+  // code: the caller can tell "the connection broke" from "the reply was cut".
+  assert.equal(run.output.error.code, "cursor_stream_error")
+  assert.deepEqual(
+    run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    // The space was already past the hold window, so only "EN" is still held.
+    ["hello ", "EN"],
+  )
+  assert.equal(
+    run.frames.filter((frame) => frame.choices[0].finish_reason !== null).length,
+    0,
+  )
+})
+
+test("a stop hit closes the reply once and never starts a continuation", () => {
+  // Requirement 2 (0.2.5): the hit short-circuits the read loop, so the end
+  // frame that follows is never read and the generation must not be continued
+  // either - continuing would generate past the marker the caller set.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stop: ["END"],
+    },
+    attempts: [{chunks: [content("hello END more"), end()]}],
+  })
+  assert.equal(run.done, true)
+  assert.equal(run.attempts, 1, "a stop hit is not a recovery case")
+  assert.equal(run.raw.includes("more"), false)
+  assert.deepEqual(
+    run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
+    ["hello "],
+  )
+  assert.equal(
+    run.frames.filter((frame) => frame.choices[0].finish_reason !== null).length,
+    1,
+    "exactly one closing frame, whichever path decided the reply was over",
+  )
+})
+
+test("a stop marker split across a continuation is still recognised", () => {
+  // Requirement 2 (0.2.5): the stop filter belongs to the generation, not to one
+  // connection. A marker whose first half arrived before the cut must still
+  // complete after the resume, otherwise the resumed reply runs past a marker
+  // the caller set.
+  const run = hostRun({
+    body: {
+      model: "auto",
+      messages: [{role: "user", content: "fixture"}],
+      stop: ["END"],
+    },
+    attempts: [
+      {chunks: [content("hello EN")]},
+      {chunks: [content("D world"), end()]},
+    ],
+  })
+  assert.equal(run.attempts, 2)
+  assert.equal(run.done, true)
+  assert.equal(run.raw.includes("world"), false)
+})
+
 test("oversized requests and attachments fail before any outbound network call", () => {
   for (const [body, status] of [
     [{messages: [{role: "user", content: "x".repeat(4 * 1024 * 1024)}]}, 413],

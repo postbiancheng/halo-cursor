@@ -124,10 +124,21 @@ struct StreamOut<'a> {
     /// Set once \u0060stop\u0060 matched. The reply is truncated at the marker, so
     /// every later delta must be discarded rather than delivered.
     stopped: bool,
+    /// Set once the caller cancelled. A cancelled generation writes nothing
+    /// further: the buffered tail is dropped instead of flushed, because the
+    /// caller has already stopped reading and those bytes are exactly what the
+    /// filters were holding back.
+    cancelled: bool,
     /// `stream_options.include_usage` as the caller set it. `None` means the
     /// caller did not say, in which case usage keeps being attached to the final
     /// chunk (the pre-0.2.3 behaviour, so no existing client changes).
     include_usage: Option<bool>,
+    /// Set once the closing chunk was written. Several paths decide the reply is
+    /// over - the Connect end frame, a stop-sequence hit, a continuation that
+    /// turns out to be unnecessary - and the caller must still see exactly one
+    /// `finish_reason` frame, so a second close is a no-op rather than a
+    /// duplicate chunk.
+    finished: bool,
 }
 
 impl StreamOut<'_> {
@@ -181,16 +192,7 @@ impl StreamOut<'_> {
         // bound. The cap is far above any real answer, so only a runaway
         // upstream loop can reach it, and reaching it is an explicit failure
         // rather than an out-of-memory abort.
-        if self.conversation.text.len() > self.max_output_bytes {
-            return Err(Error::http(
-                502,
-                format!(
-                    "Cursor 输出超过插件缓冲上限（{} MiB），已中止本次生成",
-                    self.max_output_bytes / (1024 * 1024)
-                ),
-            )
-            .with_code(codes::PLUGIN_RESOURCE_LIMIT));
-        }
+        self.charge_output()?;
         self.emit(delta, Value::Null, None)
     }
 
@@ -253,11 +255,18 @@ impl StreamOut<'_> {
     /// settling can drop a confirmed repeat but never drops unique text, so
     /// waiting for a later delta is only useful while there still is one.
     fn settle_resume(&mut self) -> Result<String> {
+        if self.cancelled {
+            return Ok(String::new());
+        }
         let released = self.resume.flush();
         self.fold_resume_dropped();
         let released = self.trim_stop(&released);
         if !released.is_empty() {
             self.conversation.text.push_str(&released);
+            // Settling writes into the same buffer the deltas do, so it has to
+            // answer to the same bound: flushing a held window is not a licence
+            // to exceed the reply cap by one window.
+            self.charge_output()?;
             self.emit(json!({ "content": released }), Value::Null, None)?;
         }
         Ok(released)
@@ -272,15 +281,82 @@ impl StreamOut<'_> {
     /// generation. A filter that already matched holds nothing, so this only
     /// delivers a real tail; it never resurrects text from after a marker.
     fn settle_stop(&mut self) -> Result<()> {
-        if self.stopped || !self.stop.is_active() {
+        if self.cancelled || self.stopped || !self.stop.is_active() {
             return Ok(());
         }
         let released = self.stop.flush();
         if !released.is_empty() {
             self.conversation.text.push_str(&released);
+            self.charge_output()?;
             self.emit(json!({ "content": released }), Value::Null, None)?;
         }
         Ok(())
+    }
+
+    /// Releases the text the stop filter is still holding when the generation is
+    /// about to fail.
+    ///
+    /// A failure ends the reply, but it must not also swallow the bytes the
+    /// matcher had not yet released: they are real output the caller would have
+    /// received had the stream not been cut, and up to one marker's length of it
+    /// can be sitting in the hold. They go out the same way the rest of the reply
+    /// did, before the error is returned.
+    ///
+    /// Three cases skip it. A cancelled generation must write nothing at all. A
+    /// stopped one already found its marker, so the hold is empty by definition.
+    /// A generation whose head never reached the caller has no stream to append
+    /// to, and opening one only to fail would be worse than the lost tail.
+    fn deliver_held_tail(&mut self) {
+        if self.cancelled || self.stopped || !self.stop.is_active() || !self.head_sent {
+            return;
+        }
+        let released = self.stop.flush();
+        if released.is_empty() {
+            return;
+        }
+        self.conversation.text.push_str(&released);
+        // The bound still applies: a reply that already hit it cannot be handed
+        // more, and this path is failing anyway.
+        if self.charge_output().is_err() {
+            return;
+        }
+        // The stream is already being torn down, so a failed write here is
+        // expected and must not mask the error that caused it.
+        let _ = self.emit(json!({ "content": released }), Value::Null, None);
+    }
+
+    /// The one place the reply buffer bound is enforced.
+    ///
+    /// Both halves of the reply are held in memory for the whole generation, so
+    /// both count: a reasoning-only loop grows exactly as fast as a text loop,
+    /// and measuring only `text` let it run to the cap unobserved. The bound is
+    /// checked after every write rather than before, so the failure names the
+    /// real total instead of the last delta's size.
+    fn charge_output(&self) -> Result<()> {
+        let held = self.conversation.text.len() + self.conversation.reasoning.len();
+        if held > self.max_output_bytes {
+            return Err(Error::http(
+                502,
+                format!(
+                    "Cursor 输出超过插件缓冲上限（{} MiB），已中止本次生成",
+                    self.max_output_bytes / (1024 * 1024)
+                ),
+            )
+            .with_code(codes::PLUGIN_RESOURCE_LIMIT));
+        }
+        Ok(())
+    }
+
+    /// Records that the caller cancelled. Nothing more may reach it: no buffered
+    /// text, no closing chunk, no continuation.
+    ///
+    /// The two ways a cancel arrives - the host failing the next write with 499,
+    /// and the upstream read reporting 499 which the recovery layer turns into
+    /// `Fail(CANCELLED)` - used to be handled in different places, and only the
+    /// first one skipped the buffer flush. Marking it on the generation makes
+    /// both paths behave the same by construction.
+    fn mark_cancelled(&mut self) {
+        self.cancelled = true;
     }
 
     fn record_usage(&mut self, usage: Option<UsageState>) {
@@ -289,7 +365,24 @@ impl StreamOut<'_> {
         }
     }
 
+    /// Closes the reply: settles both filters, records the usage and writes the
+    /// single \`finish_reason\` frame.
+    ///
+    /// Idempotent. Two independent paths can decide the reply is over - the
+    /// Connect end frame, and a stop-sequence hit which short-circuits the read
+    /// loop - and the caller must still see exactly one closing chunk. A second
+    /// call therefore settles nothing and emits nothing.
+    ///
+    /// A cancelled generation writes no closing chunk at all: the caller stopped
+    /// reading, so a \`finish_reason\` for a reply it abandoned is noise.
     fn finish(&mut self, tools: bool, usage: Option<UsageState>) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if self.cancelled {
+            return Ok(());
+        }
         // The attempt is over, so any text the resume filter was still holding
         // has to be released now: holding it past the end of the stream would
         // drop real output. A qualifying repeat is still removed here.
@@ -297,21 +390,14 @@ impl StreamOut<'_> {
         self.settle_stop()?;
         self.record_usage(usage);
         let payload = self.usage.openai();
+        let reason = json!(if tools { "tool_calls" } else { "stop" });
         if self.include_usage == Some(false) {
             // Requirement 6: OpenAI omits the usage block entirely when the caller
             // turned it off. Sending it anyway would be harmless to most clients
             // but is still a lie about the negotiated shape, so it is honoured.
-            return self.emit(
-                json!({}),
-                json!(if tools { "tool_calls" } else { "stop" }),
-                None,
-            );
+            return self.emit(json!({}), reason, None);
         }
-        self.emit(
-            json!({}),
-            json!(if tools { "tool_calls" } else { "stop" }),
-            Some(payload),
-        )
+        self.emit(json!({}), reason, Some(payload))
     }
 
     fn emit(&mut self, delta: Value, finish: Value, usage: Option<Value>) -> Result<()> {
@@ -332,25 +418,93 @@ impl StreamOut<'_> {
     }
 }
 
+/// Most stop sequences one request may declare. OpenAI accepts at most four;
+/// the ceiling here is deliberately looser than that so a client that sends a
+/// few more is not refused for a rule it cannot read, while a caller that sends
+/// thousands still cannot make the matcher scan them all per delta.
+pub(crate) const MAX_STOP_SEQUENCES: usize = 16;
+/// Longest single stop sequence, in bytes. The hold window is one byte shorter
+/// than the longest marker, so this is also the bound on text the filter may
+/// withhold from the caller.
+pub(crate) const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+/// Ceiling on the summed length of every marker, so a request cannot reach the
+/// per-marker bound on all of them at once and make every delta scan a large
+/// matcher.
+pub(crate) const MAX_STOP_TOTAL_BYTES: usize = 1_024;
+
 /// The caller stop sequences, in either accepted OpenAI shape: one string or a
-/// list of strings. Empty markers are dropped because they would match
-/// everywhere, and a marker the caller did not set is never invented.
-fn stop_sequences(body: &Value) -> Vec<String> {
+/// list of strings.
+///
+/// Empty markers are dropped because they would match everywhere, and a marker
+/// the caller did not set is never invented. The shape and the bounds are
+/// checked rather than trimmed silently: a marker list the plugin shortened
+/// would truncate the reply at a different place than the caller asked for,
+/// which is the same silent-contract change as ignoring `stop` altogether.
+fn stop_sequences(body: &Value) -> Result<Vec<String>> {
     let raw = &body["stop"];
     let mut out = Vec::new();
     match raw {
+        Value::Null => {}
         Value::String(text) => out.push(text.clone()),
         Value::Array(items) => {
             for item in items {
-                if let Some(text) = item.as_str() {
-                    out.push(text.to_string());
+                match item.as_str() {
+                    Some(text) => out.push(text.to_string()),
+                    None => {
+                        return Err(Error::http(
+                            400,
+                            "Halo Cursor 的 stop 只接受字符串或字符串数组；数组中的非字符串元素无法作为停止序列",
+                        )
+                        .with_code(codes::REQUEST_INVALID))
+                    }
                 }
             }
         }
-        _ => {}
+        _ => {
+            return Err(Error::http(
+                400,
+                "Halo Cursor 的 stop 只接受字符串或字符串数组；其他类型无法作为停止序列",
+            )
+            .with_code(codes::REQUEST_INVALID))
+        }
     }
     out.retain(|text| !text.is_empty());
-    out
+    if out.len() > MAX_STOP_SEQUENCES {
+        return Err(Error::http(
+            400,
+            format!(
+                "Halo Cursor 最多支持 {} 个 stop 停止序列，本次请求给了 {} 个",
+                MAX_STOP_SEQUENCES,
+                out.len()
+            ),
+        )
+        .with_code(codes::REQUEST_INVALID));
+    }
+    if let Some(longest) = out.iter().max_by_key(|text| text.len()) {
+        if longest.len() > MAX_STOP_SEQUENCE_BYTES {
+            return Err(Error::http(
+                400,
+                format!(
+                    "Halo Cursor 的单个 stop 停止序列最长 {} 字节，本次请求最长的一条为 {} 字节",
+                    MAX_STOP_SEQUENCE_BYTES,
+                    longest.len()
+                ),
+            )
+            .with_code(codes::REQUEST_INVALID));
+        }
+    }
+    let total: usize = out.iter().map(String::len).sum();
+    if total > MAX_STOP_TOTAL_BYTES {
+        return Err(Error::http(
+            400,
+            format!(
+                "Halo Cursor 的 stop 停止序列累计最长 {} 字节，本次请求共 {} 字节",
+                MAX_STOP_TOTAL_BYTES, total
+            ),
+        )
+        .with_code(codes::REQUEST_INVALID));
+    }
+    Ok(out)
 }
 
 fn is_heartbeat(messages: &[Field]) -> bool {
@@ -447,6 +601,10 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         )
         .with_code(codes::REQUEST_INVALID));
     }
+    // The stop list is validated with the other refusals, before any upstream
+    // call: a marker the plugin had to shorten or drop would end the reply in a
+    // different place than the caller asked for.
+    let stop_markers = stop_sequences(&body)?;
     let tools = if body["tool_choice"] == "none" {
         Vec::new()
     } else {
@@ -521,9 +679,11 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             (Some(one), None) | (None, Some(one)) => Some(one),
             (None, None) => None,
         },
-        stop: stop::StopFilter::new(stop_sequences(&body)),
+        stop: stop::StopFilter::new(stop_markers),
         stopped: false,
+        cancelled: false,
         include_usage,
+        finished: false,
     };
     let mut context = RunContext::new(messages, &tools);
     // Requirement 6.9: a resumed generation is a fresh sample, so it cannot be
@@ -552,6 +712,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         // first attempt is never blocked: the caller's own request is not
         // recovery. Every later one is, and it would be billed for nothing.
         if recovery.attempts > 1 && recovery.budget_exhausted {
+            out.deliver_held_tail();
             return Err(with_note(
                 partial_stream_error(&recovery, &timeouts),
                 max_mode_note.as_deref(),
@@ -596,12 +757,18 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
         // the transcript nor the caller stream. Settle it as soon as the attempt
         // ends, whatever the verdict: only the finished and continuing paths
         // used to flush it, so a failed attempt silently dropped up to one
-        // window of real text. A cancelled request is the one exception - the
-        // caller asked to stop, so nothing further is written to it.
-        let cancelled = matches!(&result, Err(error) if error.status == Some(499));
-        if !cancelled {
-            out.settle_resume()?;
+        // window of real text.
+        //
+        // Requirement 3 (0.2.5): a cancellation is recognised on *both* of its
+        // shapes. The host can fail the next write with 499, and the upstream
+        // read can report 499 which the recovery layer turns into
+        // \`Fail(CANCELLED)\`. Only the first used to skip the flush, so a cancel
+        // arriving the other way still delivered the buffered tail. The flag is
+        // set here, before any settling, and every later write consults it.
+        if is_cancelled(&result) {
+            out.mark_cancelled();
         }
+        out.settle_resume()?;
         // Requirement 3 (no-progress gate): a continuation exists to make the
         // reply longer. When one delivers no new visible byte, the loop is
         // repeating the same request for the same empty answer, so the fact is
@@ -755,6 +922,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                     recovery.last_cut = diagnostic;
                 }
                 if !recovery.can_continue(&timeouts) {
+                    out.deliver_held_tail();
                     return Err(with_note(
                         partial_stream_error(&recovery, &timeouts),
                         max_mode_note.as_deref(),
@@ -811,6 +979,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 }
                 let next = context.build_run(&last, &model, &conv, max_mode, &params)?;
                 if !recovery.body_allows(next.len(), &timeouts) {
+                    out.deliver_held_tail();
                     return Err(Error::http(
                         502,
                         format!(
@@ -822,7 +991,15 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                     .with_code(codes::PARTIAL_STREAM));
                 }
             }
-            Ok(AttemptEnd::Finished) => return Ok(()),
+            Ok(AttemptEnd::Finished) => {
+                // A stop-sequence hit already closed the reply inside the read
+                // loop. Calling finish again is a no-op rather than a second
+                // closing chunk, so this path is safe to take either way.
+                if !out.cancelled {
+                    out.finish(out.conversation.tools_started, None)?;
+                }
+                return Ok(());
+            }
             Ok(AttemptEnd::Ended(decision, usage, diagnostic)) => {
                 out.record_usage(usage);
                 // Requirement 13: the transport facts of the attempt that
@@ -838,6 +1015,7 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                         error.message = format!("{}；断流诊断：{detail}", error.message);
                     }
                 }
+                out.deliver_held_tail();
                 return Err(with_note(error, max_mode_note.as_deref()));
             }
             Err(mut error) if out.head_sent && error.status != Some(499) => {
@@ -863,10 +1041,30 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                 if !deliberate {
                     error.code = Some(codes::PARTIAL_STREAM.into());
                 }
+                out.deliver_held_tail();
                 return Err(with_note(error, max_mode_note.as_deref()));
             }
-            Err(error) => return Err(with_note(error, max_mode_note.as_deref())),
+            Err(error) => {
+                out.deliver_held_tail();
+                return Err(with_note(error, max_mode_note.as_deref()));
+            }
         }
+    }
+}
+
+/// True when this attempt ended because the caller cancelled.
+///
+/// A cancellation reaches the forwarder in two different shapes and both have to
+/// be recognised at the same point: the host fails the next write with status
+/// 499, or the upstream read reports 499 and the recovery layer classifies it as
+/// \`Fail(CANCELLED)\`. Treating them apart let a cancelled generation flush its
+/// held buffer and close with a finish chunk, which is exactly what the caller
+/// asked not to receive.
+fn is_cancelled(result: &Result<AttemptEnd>) -> bool {
+    match result {
+        Err(error) => error.status == Some(499) || error.code.as_deref() == Some(codes::CANCELLED),
+        Ok(AttemptEnd::Ended(EndDecision::Fail(code), _, _)) => *code == codes::CANCELLED,
+        _ => false,
     }
 }
 
@@ -1327,16 +1525,64 @@ mod tests {
     fn stop_sequences_accept_both_openai_shapes_and_drop_empty_markers() {
         // An empty marker matches everywhere and would truncate the reply at the
         // first byte, so it can never be honoured.
-        assert_eq!(stop_sequences(&json!({"stop": "END"})), vec!["END"]);
         assert_eq!(
-            stop_sequences(&json!({"stop": ["END", "STOP", ""]})),
+            stop_sequences(&json!({"stop": "END"})).unwrap(),
+            vec!["END"]
+        );
+        assert_eq!(
+            stop_sequences(&json!({"stop": ["END", "STOP", ""]})).unwrap(),
             vec!["END", "STOP"]
         );
-        assert!(stop_sequences(&json!({})).is_empty());
-        assert!(stop_sequences(&json!({"stop": null})).is_empty());
-        assert!(stop_sequences(&json!({"stop": []})).is_empty());
-        // A non-string element is ignored rather than turned into a marker.
-        assert_eq!(stop_sequences(&json!({"stop": [7, "END"]})), vec!["END"]);
+        assert!(stop_sequences(&json!({})).unwrap().is_empty());
+        assert!(stop_sequences(&json!({"stop": null})).unwrap().is_empty());
+        assert!(stop_sequences(&json!({"stop": []})).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stop_list_the_plugin_cannot_honour_is_refused_not_shortened() {
+        // Requirement 5 (0.2.5): every bound that used to be missing is now a
+        // refusal. Silently dropping one marker of a list, or truncating a long
+        // one, would end the reply somewhere other than the caller asked for -
+        // the same silent-contract change as ignoring stop altogether.
+        let too_many: Vec<String> = (0..=MAX_STOP_SEQUENCES).map(|i| format!("m{i}")).collect();
+        let error = stop_sequences(&json!({ "stop": too_many })).unwrap_err();
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.code.as_deref(), Some(codes::REQUEST_INVALID));
+        assert!(error.message.contains("最多支持"));
+
+        let long = "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1);
+        let error = stop_sequences(&json!({ "stop": long })).unwrap_err();
+        assert_eq!(error.status, Some(400));
+        assert!(error.message.contains("最长"));
+
+        // Each marker is inside its own bound, but the sum is not: the matcher
+        // scans every marker per delta, so the total is bounded separately.
+        let many: Vec<String> = (0..MAX_STOP_SEQUENCES)
+            .map(|i| format!("{i}").repeat(MAX_STOP_SEQUENCE_BYTES / 2))
+            .collect();
+        let error = stop_sequences(&json!({ "stop": many })).unwrap_err();
+        assert_eq!(error.status, Some(400));
+        assert!(error.message.contains("累计"));
+
+        // A number or object is not a marker. Dropping it silently would leave
+        // the caller believing the reply ends at a string it never sent.
+        let error = stop_sequences(&json!({"stop": [7, "END"]})).unwrap_err();
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.code.as_deref(), Some(codes::REQUEST_INVALID));
+        let error = stop_sequences(&json!({"stop": {"a": 1}})).unwrap_err();
+        assert_eq!(error.status, Some(400));
+
+        // Exactly at each bound is still accepted.
+        let at_limit: Vec<String> = (0..MAX_STOP_SEQUENCES).map(|i| format!("m{i}")).collect();
+        assert_eq!(
+            stop_sequences(&json!({ "stop": at_limit })).unwrap().len(),
+            MAX_STOP_SEQUENCES
+        );
+        let longest = "y".repeat(MAX_STOP_SEQUENCE_BYTES);
+        assert_eq!(
+            stop_sequences(&json!({ "stop": longest })).unwrap()[0].len(),
+            MAX_STOP_SEQUENCE_BYTES
+        );
     }
 
     #[test]

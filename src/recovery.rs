@@ -91,7 +91,7 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     // stopped because the last two continuations added nothing.
     let stalled = if recovery.stalled_out() {
         format!(
-            "；连续 {} 次续写没有产生任何新内容，已提前结束（继续续写只会重复同一段输出，与 maxStreamContinues 上限无关）",
+            "；连续 {} 次续写都没有向调用方交付任何新内容，已按“连续零新增内容”检测提前结束（与 maxStreamContinues 上限无关）。可能的原因包括：上游反复输出已交付过的内容、上游返回空回复、上游连接在写出任何内容前中断",
             recovery.stalled
         )
     } else {

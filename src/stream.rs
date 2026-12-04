@@ -1300,7 +1300,13 @@ mod tests {
         recovery.continues = 1;
         recovery.stalled = NO_PROGRESS_LIMIT;
         let error = crate::recovery::partial_stream_error(&recovery, &timeouts);
-        assert!(error.message.contains("没有产生任何新内容"));
+        // Requirement 4 (0.2.5): the mechanism is "consecutive zero new content",
+        // not a duplicate detector. The message says what was observed and lists
+        // the causes it can stand for, so a caller is not told the plugin knows
+        // *why* nothing arrived.
+        assert!(error.message.contains("连续零新增内容"));
+        assert!(error.message.contains("上游返回空回复"));
+        assert!(error.message.contains("上游反复输出已交付过的内容"));
         // The suggestion to raise the cap must be absent; the cause text may
         // (and does) mention the setting by name to say it is not the cause.
         assert!(!error.message.contains("可在插件设置中把"));
