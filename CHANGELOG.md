@@ -2,6 +2,34 @@
 
 本文件记录 Halo Cursor 插件的版本变更。格式参考 Keep a Changelog，版本号遵循语义化版本。
 
+## [0.2.4] - 2026-12-04
+
+收尾审计版：不新增功能。复核 v0.2.3 的四个机制（工具 ID 编解码、纯推理续接、ResumeFilter、传输异常分类），
+修掉复核中发现的 2 个真实缺陷与 2 处统计不准，补上「无有效进展」终止策略，并把 OpenAI 参数兼容策略按四类写死、逐项落到代码与测试。
+
+### 修复
+
+- **N-10 补漏（P1）**：`upstream_call_id("halo_id_")` 原先 hex 解码空串成功，把调用方编造的 id 静默改写成空 id。现在裸标记原样返回（`expose_call_id` 永不产出裸标记，因此不会与真实转义冲突）。
+- **ResumeFilter 结算（P2）**：续接与异常失败路径直接丢弃旧 filter，未判定的字节既不 emit 也不进上下文，`resumeDroppedBytes` 少记。新增 `StreamOut::settle_resume()`，`finish()` 与 `run_attempt` 返回后统一结算；用户取消（499）不结算。**已确认原实现不丢真实正文**（pending 必然是已发 tail 的前缀），损失只是诊断数字。
+- **诊断回读丢字段（P2）**：`SUPPORTED_NAMES` 闭合名单缺 `response_format`，导致按 JSON 回读时该参数被丢弃；同时补入 `max_completion_tokens`。
+- **参数名上报错误（P2）**：`max_completion_tokens` 此前被报成 `max_tokens`，调用方在自己的请求里找不到这个字段。现在按实际字段名分别记录。
+
+### 改进
+
+- **无有效进展终止（`NO_PROGRESS_LIMIT = 2`）**：只看「本次 attempt 结算后是否向调用方交付了新字节」这一个布尔事实，连续 2 次零交付即停止续接，并在错误消息里说明与 `maxStreamContinues` 无关。判据不是固定字符数——正常但缓慢的输出不会被误杀。`maxStreamContinues` 默认值保持 2（对照实验见 `docs/15-stability-report.md`）。
+- **`stop` 从「忽略」改为「输出侧真实截断」**：命中停止序列后不再发送正文，该帧 `finish_reason: "stop"`；同时如实说明上游仍会生成到结束、用量不在截断处停止。
+- **强约束参数显式拒绝（400 `cursor_request_invalid`）**：`n > 1`（一次生成只有一个 choice）、`logprobs: true` / `top_logprobs > 0`（上游无 token 概率）、`response_format.json_schema.strict: true`（无法保证结构合法）。其余降级项继续走首帧 `notice` + 诊断，完整四类分类见新增 `docs/17-openai-parameters.md`。
+
+### 复核结论（未改动，机制已正确）
+
+- 工具 ID 编解码（`src/tools.rs:74-122`）：前缀不碰撞、非法/奇数 hex 原样返回、中文与控制字符可还原、重复编解码幂等、超长 id 可还原，另补 6 个边界测试。
+- 纯推理续接（`src/stream.rs:139-151`、`648-664`）：正文与推理分别缓冲、检查点同时推进两个游标、不冷重放、不绕过工具调用与结构化输出的恢复限制。
+- C-14 TLS 握手失败（`src/chat.rs:39-81`）：SDK 不提供足以证明「请求未送达」的证据，BidiAppend 继续保持不重放，如实返回 partial。
+
+### 测试与验证
+
+- 单元测试 136 项（+13）、WASM 集成测试 83 项（+1），`cargo fmt` 与双目标 clippy 干净。
+
 ## [0.2.3] - 2026-12-03
 
 输出正确性、请求成本与模型兼容版：不新增功能，修掉两个此前未知的 P0（GPT 家族的工具结果回传、纯推理回合被冷重放），

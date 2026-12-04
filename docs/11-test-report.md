@@ -1,11 +1,11 @@
-# 测试报告（0.2.3）
+# 测试报告（0.2.4）
 
 ## 一、总览
 
 | 层级 | 数量 | 结果 | 命令 |
 | --- | --- | --- | --- |
-| Rust 单元测试 | 113 | 全通过 | `cargo test --locked --all-targets` |
-| WASM 集成测试 | 81 | 全通过 | `node --test tests/forward-wasm.mjs`（先 `cargo build --locked --release --target wasm32-unknown-unknown`） |
+| Rust 单元测试 | 136 | 全通过 | `cargo test --locked --all-targets` |
+| WASM 集成测试 | 83 | 全通过 | `node --test tests/forward-wasm.mjs`（先 `cargo build --locked --release --target wasm32-unknown-unknown`） |
 | 格式检查 | — | 通过 | `cargo fmt --all -- --check` |
 | 静态检查（host） | — | 0 warning | `cargo clippy --locked --all-targets -- -D warnings` |
 | 静态检查（wasm32） | — | 0 warning | `cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings` |
@@ -19,7 +19,7 @@
 | 长流冒烟 | 原生 1 目标 + 续接 1 段 | 原生如实报「未达成」 | `./scripts/smoke-local.sh` |
 | 客户端版本对照 | 3 个 `x-cursor-client-version` × 2 次 | 见 §4.7 | `node scripts/version-probe.mjs` |
 
-各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；**0.2.3 为 113 / 81**。
+各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；0.2.3 为 113 / 81；**0.2.4 为 136 / 83**。
 
 ## 二、单元测试分布（113）
 
@@ -39,7 +39,7 @@
 | `src/client.rs` | 3 | JWT 过期提示钳制、已过期不被推入未来、无有效载荷返回空 |
 | `src/auth.rs` | 1 | 公开账号视图不泄露密钥 |
 
-## 三、WASM 集成测试（81）
+## 三、WASM 集成测试（83）
 
 通过自建宿主桩（`hostRun`）在**真实 WASM 二进制**上跑完整转发路径。0.2.3 新增 17 项，其余为 0.2.2 及更早累积。
 

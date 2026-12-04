@@ -79,7 +79,7 @@
 | 故意中止被改名（§11） | 首字节之后任何错误都被重写成 `cursor_partial_stream`，资源上限与非法工具参数的真实原因被抹掉 | 资源上限、非法工具参数、工具全被拒保留自己的码 | 集成用例 |
 ## E. 结论
 
-- 34 个已确认问题（0.1.13 基线 24 + 0.2.1 追加 N-01 + 0.2.2 追加 N-02…N-09 + 0.2.3 追加 N-10）全部修复，无未处理的 P0。
+- 38 个已确认问题（0.1.13 基线 24 + 0.2.1 追加 N-01 + 0.2.2 追加 N-02…N-09 + 0.2.3 追加 N-10 + 0.2.4 追加 N-12…N-15）全部修复，无未处理的 P0。
 - A 类 13 项是第三方限制，全部有明确降级方案或明确边界，且已在文档中如实标注，未把降级说成根因修复。
 - B 类 8 项是有意取舍，代价逐条写明。
 - C 类 7 项未做，原因逐条写明。
@@ -93,3 +93,24 @@
 | `recovery_budget_ms` | 字段恒为 `None`，形同死配置 | 改为 `Some(600_000)`（10 分钟），**只做续接闸门，绝不当下载超时**（需求 3.4）。`RecoveryState` 增 `started_at_ms`/`budget_exhausted`，`note_now()` 在 forward 循环里推进，`can_continue()` 读该标志。长流实测最长 60.8 s，600 s 不会误杀。 | 单测 `the_generation_budget_gates_continuation_only`（599 999 ms 不耗尽 / 600 000 ms 耗尽）；真实长流 46.7 s 仍单条流完成 |
 | zip 不可复现 | `zip -r` 遍历目录，entry mtime 与顺序漂移 | `scripts/pack.sh` 用 `git log -1 --pretty=%ct` 定 mtime、显式有序 `ENTRIES`、`touch -t` 后 `zip -X` | 同提交连跑两次 SHA256 完全一致（`32004295…5834d`） |
 | 死配置 | `Timeouts.tool_count_wait_ms` 在删掉静默兜底后无读取点 | 删除字段 | clippy `-D warnings` 双目标干净 |
+## H. 0.2.4 复核结论（v0.2.4 收尾审计，m06438）
+
+复核目标是 v0.2.3 已有机制是否真的成立，而不是再改一版架构。四项机制（工具 ID 编解码、纯推理续接、ResumeFilter、C-14 传输分类）**复核后确认成立**，只补边界测试；
+另外发现 4 个真实缺陷（1 个 P1、3 个 P2）与 1 个策略空白。
+
+| 项 | 问题 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| **N-12（P1）** | \`upstream_call_id("halo_id_")\` 把裸标记解码成空 id（\`hex::decode("")\` 返回 \`Ok(vec![])\`），调用方编造的 id 被静默改写成另一个 id | \`rest.is_empty()\` 时原样返回；注释说明 \`expose_call_id\` 永不产出裸标记 | 单测 \`invalid_or_odd_hex_after_the_marker_is_left_alone\` 等 6 项 |
+| **N-13（P2）** | 续接分支与异常失败路径直接替换/丢弃 \`ResumeFilter\`，未判定字节既不 emit 也不进上下文，\`resumeDroppedBytes\` 少记 | \`StreamOut::settle_resume()\` 统一结算，\`finish()\` 与 \`run_attempt\` 返回后都调用；499 取消不结算 | 单测 \`an_attempt_that_ends_while_holding_counts_the_dropped_bytes\` |
+| **N-14（P2）** | 诊断回读的闭合名单 \`SUPPORTED_NAMES\` 缺 \`response_format\`，按 JSON 回读时该参数被丢弃 | 补 \`response_format\` 与 \`max_completion_tokens\` | 回读路径单测 |
+| **N-15（P2）** | \`max_completion_tokens\` 被上报成 \`max_tokens\`，调用方在自己的请求里找不到该字段 | 拆成两个独立条目，各用自己的真实字段名 | 单测 \`each_length_limit_is_reported_under_the_name_the_caller_used\` |
+| **策略空白（§3）** | 续接次数未耗尽但连续多次零交付时会一直重试到预算上限 | \`NO_PROGRESS_LIMIT = 2\`：只看「本次 attempt 是否交付新字节」这一布尔事实，连续 2 次零交付即停；判据不是固定字符数，缓慢但正常的输出不受影响 | 单测 3 项（含「与 \`maxStreamContinues\` 无关」的原因文案断言） |
+
+### 复核后确认无需改动的机制
+
+| 机制 | 结论 | 依据 |
+| --- | --- | --- |
+| 工具 ID 编解码 | 前缀不碰撞（安全 id 永不以 \`halo_id_\` 开头）、非法/奇数 hex 原样返回、中文与控制字符可还原、重复编解码幂等、超长 id 可还原 | \`src/tools.rs:74-122\` + 11 个单测 |
+| 纯推理续接 | 正文/推理分别缓冲、检查点同时推进两个游标（不冷重放、不回填重复）、不绕过工具调用与结构化输出的恢复限制 | \`src/stream.rs:139-151\`、\`648-664\` |
+| ResumeFilter | pending 非空时必然是已发 tail 的前缀（发散即 \`release_all\`），因此**不丢真实正文**；真实损失只有计数 | \`src/resume.rs\` push/release 路径 |
+| C-14 TLS 握手失败 | SDK 无结构化 phase 字段，\`status\` 只在收到响应头后有值，无法证明请求未送达 → 不重放是正确取舍 | \`sdk/src/lib.rs:33-45\`、\`sdk/src/abi.rs:74-82\` |
