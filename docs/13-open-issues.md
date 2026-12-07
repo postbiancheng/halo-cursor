@@ -1,4 +1,4 @@
-# 未解决问题与能力限制清单（0.2.5）
+# 未解决问题与能力限制清单（0.2.6）
 
 本文件如实列出**本轮整改后仍然存在**的问题。区分三类：
 
@@ -22,7 +22,7 @@
 | C-08 | `origins` 与 `allowed_hosts` 语义不同 | 收紧 origins 不影响登录跳转 | `origins` 只列插件自身发请求的 2 个域名；`allowed_hosts` 保留 4 项供宿主登录 UI 约束浏览器跳转 | 阶段六复核 |
 | C-09 | 宿主 session 存储不跨 dispatch 共享 | 插件写进 session 的诊断环，另一次调用（如 `usage.query`）读不到 | 诊断改为随调用方自己的流下发（C-02 的 SSE 注释）；`usage.query` 里的快照只在同实例场景有意义 | 实测：6 次真实对话后 8 次 `usage.query` 恒为 `clientRequests=0` |
 | C-10 | `memory_mib` / `concurrency` 无契约文档 | 无法据此推导单实例真实上限 | 只把 `memory_mib` 当声明预算，不除以并发；插件用自身缓冲上限 + 实测线性内存自证（`docs/16`） | SDK checkout 中除 manifest 外无 `memory_mib` 说明 |
-| C-11 | **本机网络出口对「客户端→服务端应用层上行静默」约 30 s 即回收**，与 Cursor 服务端协议无关 | 单条 RunSSE 连接无法承载长时间生成；4500 字任务在续接上限 0/1/2/3/5 下**都完不成** | 生成级续接作为一等机制（预算 0–5、有界退避、去重裁剪、计费可见）；原生单连接长流在冒烟里如实标为 UNMET | 独立 HTTP/1.1、HTTP/2、WebSocket 对照实验均复现（`experiments/transport-probe/docs/transport-architecture.md` §1–§3）；静止 30.01 s 被切时空闲仅 0–49 ms；同一宿主 h2 PING 保活实测 300.35 s；出口侧取证见 `docs/loon-egress.md` |
+| C-11 | **本机网络出口对「客户端→服务端应用层上行静默」约 30 s 即回收**，与 Cursor 服务端协议无关。**2026-12-07 网络出口修复后已不复现** | 修复前：单条 RunSSE 连接无法承载长时间生成，4500 字任务在续接上限 0/1/2/3/5 下都完不成。修复后：同一插件零改动，40/60/120/300 s 四档各 3 次全部单连接 `end_frame` 完成，4500 字任务 3/3 一次生成内完成 | 生成级续接作为一等机制（预算 0–5、有界退避、去重裁剪、计费可见）**保留不删**；网络已恢复，原生单连接长流验收转为常态门禁 | 历史取证：独立 HTTP/1.1、HTTP/2、WebSocket 对照实验均复现 30 s 回收（`experiments/transport-probe/docs/transport-architecture.md` §1–§3），静止 30.01 s 被切时空闲仅 0–49 ms，同一宿主 h2 PING 保活实测 300.35 s，出口侧取证见 `experiments/transport-probe/docs/egress-comparison.md`。恢复后对照：h1 SSE 零上行 300.12/300.11/300.01 s、api2.cursor.sh h2 acks-only 300.50/300.52/300.52 s、原生验收 12/12 PASS（`results/network-baseline-20261207-140609.log`、`results/native-acceptance-20261207-132313.log`） |
 | C-12 | 宿主 `accounts` 表的凭据是加密存储（`data` 列 28 KB、非 JSON） | 无法取出 access token 直连 `api2.cursor.sh` 做旁路对照，也无法在插件外复现原生连接寿命 | 只用插件自己的请求做对照实验（`docs/11` 第 4.7 节按 `clientVersion` 分组，三个版本都在 30.07–30.12 秒被切断），结论限定在插件可控范围 | 不解密宿主凭据是正确边界，未尝试绕过 |
 | C-13 | 官方 `cursor-agent` 的非交互认证不可用（`-p` 与 `--list-models` 都报 `Authentication required`），桌面端 Cursor 也无脚本接口 | 无法用官方客户端做同网络环境的长流对照组 | 改用同一宿主、同一账号、只改 `x-cursor-client-version` 的组内对照；跨 provider 的宿主 `requests` 记录证明宿主 HTTP 通道不限长（halo-cursor 最长 860 748 ms、raccoon 304 528 ms） | `docs/11` 第 4.7 节 |
 | C-14 | 续接那一次的上行 append 可能新建 TLS 连接且握手失败（实测 `tls handshake eof`） | append 是否送达无法确认，重放有重复计费风险 | 视为模糊失败，不重放，如实返回 `partial`；32 次稳定性运行里出现 1 次，续接修复率 88% | 宿主 row 10249（2026-12-03 11:37:52）；`tests/forward-wasm.mjs` 的 `an ambiguous initial append is not replayed` 固定该语义；是否改为「新建连接有界重试一次」属策略取舍，本轮不做 |
@@ -52,7 +52,7 @@
 | 登录流程端到端自动化 | 未做 | 需要人工在浏览器完成 OAuth，无法自动化；`allowed_hosts` 已保留完整清单 |
 | 真实上游异常路径 | 无法按需复现 | 31 秒 close_notify、容量错误、Max Mode 错误都是概率性的；由桩测试覆盖，已在 `docs/10` 明确区分「真实已验证」与「仅桩验证」 |
 | 批内断流（真实上游） | `scripts/tool-call-test.mjs` 里标记为 SKIP | 无法在真实上游的指定时刻注入切断；确定性覆盖在 `tests/forward-wasm.mjs` |
-| DSH 桌面客户端任务验收 | 0.2.5 仍未做 | 本机没有可脚本化的 `dsh` CLI（`app.asar` 内无 CLI 入口），桌面端需要人工在模型选择器里切换。历史 `requests` 表有 227 次 `client=deepseek-harness`+`provider=halo-cursor` 记录，证明该链路可用；0.2.4 与 0.2.5 的桌面任务都列为待人工验证，不用 OpenCode 的结果代替 |
+| DSH 桌面客户端任务验收 | 0.2.6 已部分补齐（非人工点击） | 本机没有可脚本化的 `dsh` CLI，桌面端仍需人工在模型选择器里切换。0.2.6 用 DSH 子代理在隔离工程（`/private/tmp/dsh-accept2`：读四文件 → 新增 `to_query` → 补 3 个测试 → pytest 5 passed → 核验磁盘内容）跑通了「多文件读取 + 代码修改 + 执行测试 + 按失败修复」链路，**且经 `relay/gpt-5.6-sol-1m` 落到 `provider=halo-cursor`**（已在 `requests` 表核对 provider 字段）。但另一次同类任务（`/private/tmp/dsh-accept`）实际落到 workbuddy 渠道，**不算本插件证据**——判定 DSH 验收是否有效必须先查宿主 `requests` 的 `provider` 字段。长上下文、用户取消、多轮会话仍未在 DSH 桌面端人工验收 |
 | 单实例内并发 | 未做 | 宿主按 `concurrency: 8` 起多实例；真实并发脚本验证的是 1/2/4/8 个并行客户端请求 |
 | 图片能力 | `capabilities.images = false` | 上游对话协议未提供图片输入通路，本轮不改协议 |
 
@@ -83,7 +83,7 @@
 | 故意中止被改名（§11） | 首字节之后任何错误都被重写成 `cursor_partial_stream`，资源上限与非法工具参数的真实原因被抹掉 | 资源上限、非法工具参数、工具全被拒保留自己的码 | 集成用例 |
 ## E. 结论
 
-- 38 个已确认问题（0.1.13 基线 24 + 0.2.1 追加 N-01 + 0.2.2 追加 N-02…N-09 + 0.2.3 追加 N-10 + 0.2.4 追加 N-12…N-15）全部修复，无未处理的 P0。
+- 39 个已确认问题（0.1.13 基线 24 + 0.2.1 追加 N-01 + 0.2.2 追加 N-02…N-09 + 0.2.3 追加 N-10 + 0.2.4 追加 N-12…N-15 + 0.2.6 追加 N-16）全部修复，无未处理的 P0。
 - A 类 13 项是第三方限制，全部有明确降级方案或明确边界，且已在文档中如实标注，未把降级说成根因修复。
 - B 类 8 项是有意取舍，代价逐条写明。
 - C 类 7 项未做，原因逐条写明。
@@ -118,3 +118,26 @@
 | 纯推理续接 | 正文/推理分别缓冲、检查点同时推进两个游标（不冷重放、不回填重复）、不绕过工具调用与结构化输出的恢复限制 | \`src/stream.rs:139-151\`、\`648-664\` |
 | ResumeFilter | pending 非空时必然是已发 tail 的前缀（发散即 \`release_all\`），因此**不丢真实正文**；真实损失只有计数 | \`src/resume.rs\` push/release 路径 |
 | C-14 TLS 握手失败 | SDK 无结构化 phase 字段，\`status\` 只在收到响应头后有值，无法证明请求未送达 → 不重放是正确取舍 | \`sdk/src/lib.rs:33-45\`、\`sdk/src/abi.rs:74-82\` |
+
+## I. 0.2.6 网络恢复后验收与修复（m10210 / m10246）
+
+C-11 的上游网络原因已排除（出口不再回收静默上行连接），本轮目标转为「正常网络下插件是否已具备原生稳定长流能力」。
+结论：**具备**。§3 原生单连接验收 12/12 PASS，同时发现并修掉 1 个此前被长流失败掩盖的真实缺陷（N-16）。
+
+| 项 | 问题 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| **N-16（P1）** | 上游在「模型先发起工具调用、随后放弃」时发 `7 writing → 2 started → 27 count → 3 completed`（**无 exec**）。`ToolCallState::update` 对 `3` 的守卫要求「已 writing 且**未** started」，把这条 completed 丢掉 → `satisfied()` 少算 → `incomplete()` 为真 → 正文已完整交付却被判 `partial=true` + `cursor_tool_batch_incomplete`、`finish_reason=null` | 守卫改为「已 writing **或** 已 started，且未 emitted」；`satisfied()` 对已 emitted 的 id 去重计数；新增 `closes_turn() = settled() && (has_tools() || answered > 0)` 取代 `settled()` 作为提前结束回合条件，纯被放弃的批次必须读到上游结束帧 | 单测 5 项（`an_abandoned_call_completes_the_declared_batch`、`an_abandoned_call_finishes_as_a_normal_reply`、`a_completion_for_an_unknown_call_does_not_pad_the_batch`、`a_call_that_is_completed_and_emitted_counts_once`、`a_truly_missing_call_still_fails_the_batch`）；真实工具调用套件 11 passed / 0 failed / 1 skipped |
+
+### 取证方式（区分观察与推测）
+
+- **观察**：在实验构建里给诊断记录加临时字段（`updateHist`/`toolExpected`/`toolStarted`/`toolCompleted`），打印上游原始事件序列。放弃路径 3/3 出现 `3`；12 个真实调用样本 0 次出现 `3`。
+- **观察**：宿主 `requests` 表 `provider='halo-cursor'` 共 1943 条，其中 `error like '%工具调用批次未收全%'` 仅 8 条，全部来自本轮探测（`status=200`、`duration 6693–7895 ms`）→ 真实流量里极少触发，但一旦触发就是「正文完整却报错」。
+- **推测（未验证）**：`3` 在上游的确切语义（「放弃」还是「已交付完毕」）只能从「真实调用从不发 3、放弃调用必发 3」这一相关性推断，无上游文档佐证。
+
+### 本轮确认无需改动的机制
+
+| 机制 | 结论 | 依据 |
+| --- | --- | --- |
+| 生成级续接 / 纯推理续接 / 冷重放 / ResumeFilter / StopFilter / stalledContinues | **保留不删**。网络恢复不是删除异常恢复逻辑的理由；正常请求本轮 0 次触发续接（137/140 首试成功，3 次失败全为上游 `cursor_capacity`） | `results/stability-20261207.log`、`results/native-acceptance-20261207-132313.log` |
+| 确定性故障注入 | 87 项 WASM 集成测试覆盖 EOF 续接、心跳超时、工具批次、取消、资源上限，全部通过 | `tests/forward-wasm.mjs` |
+| 协议心跳 | 与传输层保活需求分开：心跳是 Cursor 协议要求，未删除 | `src/stream.rs` `heartbeat_ms` |

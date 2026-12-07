@@ -2,6 +2,35 @@
 
 本文件记录 Halo Cursor 插件的版本变更。格式参考 Keep a Changelog，版本号遵循语义化版本。
 
+## [0.2.6] - 2026-12-07
+
+单点修复版：只修一个由真实网络验收发现的工具批次误判，不做任何其他改动。
+
+### 修复
+
+- **N-16（P1）上游已放弃的工具调用被判成「批次未收全」**：上游在模型「先发起调用、随后放弃」时发的是
+  `UPDATE_TOOL_STARTED`（字段 2）→ `UPDATE_TOOL_COUNT`（字段 27）→ `UPDATE_TOOL_COMPLETED`（字段 3），
+  **没有 exec**。而 `ToolCallState::update` 里 `3` 的守卫要求「已 writing 且未 started」，把这种先 started
+  再 completed 的序列整条丢掉，`satisfied()` 少算一个 → `incomplete()` 为真 → 正文已完整交付却被判
+  `partial=true` + `cursor_tool_batch_incomplete`、`finish_reason` 为 null。
+  实测对照（claude-sonnet-4-5，12 个真实调用样本）：真实调用路径的事件序列是 `7→2→exec`、**从不发 3**；
+  放弃路径是 `7→2→27→3`、**从不发 exec**。因此 `3` 是上游对「该调用已结束、不会有 exec」的显式声明，
+  与「靠静默时间推断批次结束」（需求 5.2 明令禁止）性质不同。
+  修法：守卫改为「已 writing **或** 已 started 且未 emitted」，并给 `satisfied()` 加去重（已 emitted 的 id
+  不再从 completed 里重复计数），避免乱序重复计数掩盖真正缺帧。新增 `closes_turn()`（`settled() && (has_tools() || answered > 0)`）
+  作为提前结束回合的条件，纯被放弃的批次不再提前收尾，必须读到上游结束帧。真正缺帧仍照旧报错。
+
+### 测试与验证
+
+- 单元测试 148 项（+5）：放弃调用可结算批次、放弃调用按正常回复收尾、未知 id 的 completed 不给批次凑数、
+  completed 与 emitted 重叠只计一次、真正缺帧仍然失败。
+- WASM 集成测试 87 项，全部通过。
+- 真实宿主回归：工具调用套件 11 passed / 0 failed / 1 skipped（此前稳定失败的
+  `an undeclared tool is never invented` 现为 `finish=stop`）；输出完整性 6/6；模型矩阵 9 模型 × 4 任务 = 36/36。
+- 原生单连接长流回归（`scripts/native-acceptance.sh`，`maxStreamContinues=0`）：40/60/120/300 s 各 3 次 +
+  4500 字任务 3 次 = **15/15 PASS**，每次均插件 `attempts=1`、`continues=0`、宿主 `attempts=1`、`end_frame`、`partial=false`。
+- `bash scripts/smoke-local.sh` `SMOKE PASS`；148 单测、87 项 WASM 集成测试与 `cargo fmt` / `clippy`（宿主 + wasm32）全绿。
+
 ## [0.2.5] - 2026-12-04
 
 边界修复版：不新增功能、不做架构重构。修复 0.2.4 遗留的五类边界缺陷——停止序列的最早位置语义、

@@ -1,0 +1,43 @@
+host http://127.0.0.1:3065 | model claude-sonnet-4-5 | provider halo-cursor
+- a single tool call arrives complete and well formed ... PASS (3038ms)
+- two tool calls in one turn keep distinct ids and arguments ... PASS (3472ms)
+- a tool result is accepted and the turn finishes with an answer ... PASS (7554ms)
+- a second tool round after a result keeps working ... PASS (13076ms)
+- tool arguments survive Chinese, newlines and quoting ... PASS (3767ms)
+- large tool arguments are not truncated ... PASS (10755ms)
+- prose and a tool call can arrive in the same reply ... PASS (4111ms)
+- a failed tool result is reported without breaking the turn ... PASS (11007ms)
+- an undeclared tool is never invented ... FAIL (6697ms)
+- results are matched to their own tool call id ... PASS (8734ms)
+- a cancelled request leaves the provider usable ... PASS (6413ms)
+- a cut inside a tool batch is covered deterministically, not here ... SKIP (0ms)
+
+=== tool-call report ===
+PASS  a single tool call arrives complete and well formed
+      status=200 calls=1 finish="tool_calls" chars=0 ms=3038
+PASS  two tool calls in one turn keep distinct ids and arguments
+      status=200 calls=2 finish="tool_calls" chars=0 ms=3471
+PASS  a tool result is accepted and the turn finishes with an answer
+      first: status=200 calls=1 finish="tool_calls" chars=0 ms=3265 | second: status=200 calls=0 finish="stop" chars=26 ms=4288
+PASS  a second tool round after a result keeps working
+      rounds=2 chars=30
+PASS  tool arguments survive Chinese, newlines and quoting
+      status=200 calls=1 finish="tool_calls" chars=0 ms=3767
+PASS  large tool arguments are not truncated
+      status=200 calls=1 finish="tool_calls" chars=0 ms=10754 noteChars=1775
+PASS  prose and a tool call can arrive in the same reply
+      status=200 calls=1 finish="tool_calls" chars=21 ms=4111
+PASS  a failed tool result is reported without breaking the turn
+      first: status=200 calls=1 finish="tool_calls" chars=0 ms=3863 | second: status=200 calls=0 finish="stop" chars=181 ms=7143
+FAIL  an undeclared tool is never invented
+      status=200 calls=0 finish=null chars=19 ms=6696 error="Cursor 工具调用批次未收全"
+      ! transport/error: Cursor 工具调用批次未收全
+      ! finish_reason=null
+PASS  results are matched to their own tool call id
+      first: status=200 calls=2 finish="tool_calls" chars=0 ms=3564 | second: status=200 calls=0 finish="stop" chars=21 ms=5170
+PASS  a cancelled request leaves the provider usable
+      cancelled: status=null calls=0 finish=null chars=0 ms=2006 error="aborted" | after: status=200 calls=0 finish="stop" chars=2 ms=4407
+SKIP  a cut inside a tool batch is covered deterministically, not here
+      ! needs an injected cut mid-batch; covered by tests/forward-wasm.mjs and the 30 s upstream lifetime
+
+10 passed, 1 failed, 1 skipped

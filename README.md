@@ -21,7 +21,9 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 
 当前使用 Cursor 的 HTTP 兼容路径，上行发给 `BidiAppend`，下行读 `RunSSE`。Cursor 的原生 `AgentService/Run` 使用 HTTP/2 双向 Connect 流，接入它需要宿主在同一请求中持续写入和读取。
 
-这两条流式 RPC 的传输协议版本由运行环境决定，插件无权选择，也无法感知或干预连接建立与切断。实测在本机环境下，活跃流会在约 31 秒被对端以无 TLS `close_notify` 的方式异常中断（非空闲超时、非心跳饥饿）。该断开发生在插件可控范围之外，插件层无法消除，只能在其发生后续写兜底，因此下文「断流续写」是降低影响的手段，不是根因修复。
+这两条流式 RPC 的传输协议版本由运行环境决定，插件无权选择，也无法感知或干预连接建立与切断。
+
+**关于「约 30 秒断流」（历史问题 C-11，已定位并已消失）**：2026-11 至 2026-12 初，本机网络出口会在「同一条 TCP 连接上客户端→服务端应用层字节静默约 30 秒」时回收该连接（对端以无 TLS `close_notify` 结束，非空闲超时、非心跳饥饿），与 Cursor 服务端协议无关——独立 HTTP/1.1、HTTP/2、WebSocket 探针在多个上游主机上均复现，换代理客户端（Loon→Surge）与接入模式（TUN/HTTP 代理/SOCKS5）都不改变判据。网络出口修复后该现象不再出现：h1 SSE 零上行存活 300 s、`api2.cursor.sh` h2 无 PING 存活 300 s、原生单连接 40/60/120/300 s 四档各 3 次全部 `end_frame` 完成（见 `experiments/transport-probe/`）。历史取证与对照矩阵完整保留在该目录，不因问题消失而删除。下文「断流续写」仍是**异常兜底**，不是长流的必要条件。
 
 - 对话优先读取账号缓存，模型发现由 `models.refresh` 执行。目录暂时不可用时仍可尝试最近一次成功的模型映射。
 - 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用只认 Cursor 声明的批次计数收尾，绝不靠静默时间推断；调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
@@ -41,11 +43,12 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：33 个问题的证据行号、需求条款、修法与状态 |
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
 | [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
-| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：83 单测 + 64 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
+| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：148 单测 + 87 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
 | [docs/15-stability-report.md](docs/15-stability-report.md) | 长期稳定性报告：任务成功率、首字延迟、断流率、续接成功率、错误分布 |
 | [docs/16-resource-limits.md](docs/16-resource-limits.md) | 资源上限与内存语义：每处缓冲的上限、实测线性内存、能证明什么与不能证明什么 |
-| [experiments/transport-probe/](experiments/transport-probe/README.md) | 传输层独立调查（不进安装包）：C-11 对照实验、h2 可行性、RunPoll 协议结论、Loon 出口取证 |
+| [docs/17-openai-parameters.md](docs/17-openai-parameters.md) | OpenAI 参数兼容策略：完全支持 / 部分支持 / 允许降级 / 显式拒绝四类 |
+| [experiments/transport-probe/](experiments/transport-probe/README.md) | 传输层独立调查（不进安装包）：C-11 根因与对照实验、网络恢复前后对比、h2 可行性、RunPoll 与 WebSocket Bridge 结论 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更 |
 | [docs/archive/](docs/archive/README.md) | 历史阶段报告（0.1.13–0.2.2 过程记录，结论已被取代） |
 
@@ -71,7 +74,7 @@ rustup toolchain install --no-self-update
 
 冒烟分两段，语义不同：
 
-- **原生单连接长流**：临时把 `maxStreamContinues` 设为 0，逐个目标断言插件 `attempts==1`、`continues==0`、宿主未重试。目标由 `HALO_CURSOR_NATIVE_DURATIONS` 指定（默认 `40 60 120 300`，显式传空串可跳过）。实测四个目标都会在约 30 秒被上游切断（第三方连接寿命），脚本以退出码 3 报告「原生长流未验证」，不打印通过。
+- **原生单连接长流**：临时把 `maxStreamContinues` 设为 0，逐个目标断言插件 `attempts==1`、`continues==0`、宿主未重试、`endReason=end_frame`、`partial=false`。目标由 `HALO_CURSOR_NATIVE_TARGETS` 指定（默认 `40 60 120 300`，显式传空串可跳过），重复次数由 `HALO_CURSOR_NATIVE_REPEATS` 指定（默认 3）。网络恢复后实测 12/12 PASS（单连接 64–444 s），另有 4500 字长任务 3/3 在一次上游生成内完成。
 - **生成级续接**：把上限设为 5，确认真实切断被续接修复，并报告用了多少次。
 
 退出码：0 全通过、1 硬失败、3 原生单连接长流未达成（如实标记）。
@@ -119,6 +122,7 @@ git push origin v0.2.3
 
 ## 版本摘要
 
+- **0.2.6**：单点修复。修掉上游「模型先发起工具调用、随后放弃」时的误判：上游发 `7 writing → 2 started → 3 completed` 且无 exec，旧守卫要求「已 writing 且未 started」，把这条 `completed` 丢掉，导致正文已完整交付却被判 `partial=true` + `cursor_tool_batch_incomplete`。现按上游显式声明结算该批次，并让纯被放弃的批次继续读到结束帧，按正常回复收尾；真正缺帧仍照旧报错。实测取证：真实调用路径从不发字段 3，放弃路径必发。新增 5 个单测（共 148），WASM 集成测试 87 项全过。
 - **0.2.3**：输出正确性、请求成本与模型兼容。修掉两个 P0：GPT 系列的工具结果回传（上游工具 id 含换行，旧实现把换行改成 `__`，回传后上游匹配不到结果）与纯推理回合被冷重放（思考超过 30 秒的请求必然失败且重复计费）；续接去重改为跨增量的有界过滤；诊断补到 attempt 级并修正「把最终失败数当断流数」的口径；OpenAI 参数逐项声明支持边界；`chat.rs` 按职责拆出 `request.rs`/`tools.rs`/`recovery.rs`/`resume.rs`。真实验证：输出完整性 6/6、多模型矩阵 74/74、工具调用 11/0/1、OpenCode 任务 10/10、稳定性 31/32，续接上限阶梯证明默认值 2 是第一个可靠档位。共 113 单测 / 81 集成。
 - **0.2.2**：生产稳定性完善。复核 25 项整改并修掉 8 个新缺陷（4 个 P0）：宿主错误分类枚举越界、工具批状态被重置、零产出断流直接失败（改为重放同一请求）、MCP 握手被计为被拒工具调用；另有续接预算死配置、诊断在真实宿主不可读（改为随调用方流下发）、结构化输出被续接、续接正文重复。资源上限统一为 `cursor_plugin_resource_limit`，故意中止不再被改写成 `cursor_partial_stream`。新增真实工具调用（12 用例）、OpenCode 客户端任务（10 项）、1/2/4/8 并发、可配置规模长期稳定性四个脚本，冒烟拆成原生/续接两段。新增 83 个单测与 64 个 WASM 集成测试。
 - **0.2.1**：修复宿主契约违例——`classify` 的 `upstream_code` 此前输出 gRPC 状态**名字**（空串时触发宿主 `invalid type: string "", expected i64`，整条分类被丢弃、真实错误被覆盖并重试 3 次），现改为数字码或 `null` 并透传 `reset_at`；启用单次生成 10 分钟时间预算，仅作续接闸门、绝不当下载超时；打包脚本改为可复现 zip。新增 62 个单测与 45 个 WASM 集成测试。

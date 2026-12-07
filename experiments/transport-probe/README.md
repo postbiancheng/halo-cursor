@@ -14,6 +14,8 @@
 6. **换代理客户端（Loon → Surge）不解决 C-11**：Surge 下 h1 SSE 零上行 30.26/30.01/30.01 s、经 HTTP 代理与 SOCKS5 均 30.01 s、WS 真静默 29.60/29.62/29.65 s、h2 acks-only 30.22 s ×3，与 Loon 同量级；只有 h2 带 10 s PING 才存活 300 s。判据是「该连接上是否有客户端→服务端上行应用层字节」，与客户端实现和接入模式无关。
 7. **RunPoll 实机验证后判定不可用**：它是**控制/保活通道，不是数据通道**——只返回心跳与 KV，正文恒 0 字节；用同一 `request_id` 调用还会**夺走 RunSSE 的正文**（6/6）。路线已终止，详见 [docs/runpoll-poc.md](docs/runpoll-poc.md)。
 
+8. **网络出口修复后 C-11 已不复现（2026-12-07）**：h1 SSE 零上行 300.12/300.11/300.01 s 存活、`api2.cursor.sh` h2 无 PING 300.50/300.52/300.52 s 存活、正式插件 v0.2.5 零改动下原生单连接 40/60/120/300 s 四档各 3 次全部 `end_frame` 完成、4500 字长任务 3/3 一次生成内完成。上面的 1–7 条因此应读作**故障网络时期的历史取证**，它解释了那段时间的全部现象，但不再是当前网络的常态。
+
 详见：[transport-architecture.md](docs/transport-architecture.md)（根因与对照矩阵）。
 
 ## 目录
@@ -41,6 +43,12 @@
 | [run-matrix.sh](run-matrix.sh) | 重跑对照矩阵的驱动脚本（Loon 时期） |
 | [run-surge-matrix.sh](run-surge-matrix.sh) | Surge 主矩阵驱动脚本（A/E/G1/G2） |
 | [run-surge-supplement.sh](run-surge-supplement.sh) | Surge 补充矩阵驱动脚本（E′/H/I） |
+| [probes/probe_download.py](probes/probe_download.py) | 大文件下载完整性探针：同一 URL 用两种分块各下一次，比对字节数与 SHA-256（两种分块都完整才算 MATCH） |
+| [run-network-baseline.sh](run-network-baseline.sh) | **网络恢复后**基线：h1 SSE 零上行 300 s ×3、h2 无 PING 300 s ×3、WS 真静默 ×3、10 MiB 下载 ×3 |
+| [run-network-supplement.sh](run-network-supplement.sh) | **网络恢复后**补充：WS 正常回 pong 300 s ×3、50/100 MiB 下载各 2 次 |
+| [results/network-baseline-20261207-140609.log](results/network-baseline-20261207-140609.log) | 恢复后基线原始输出（A/B/C/D 组） |
+| [results/network-supplement-20261207-144024.log](results/network-supplement-20261207-144024.log) | 恢复后补充原始输出（C2/D2 组，含 50 MiB 与 100 MiB 的 SHA-256） |
+| [results/native-acceptance-20261207-132313.log](results/native-acceptance-20261207-132313.log) | 正式插件原生单连接长流验收 12/12 PASS（40/60/120/300 s ×3 + 4500 字 ×3） |
 
 ## 复现
 
@@ -61,4 +69,4 @@ python3 probes/runpoll_scan.py                  # 读本机 cursor-agent bundle�
 
 - 这些探针是**实验代码**，不是插件代码，也不代表插件行为；插件源码在本轮调查中一行未改。
 - 未做过的实验一律写「未验证」，包括：宿主开启 h2 后的 RunSSE 长流、官方 Cursor 客户端对照（需人工登录）。不把推断写成实测。
-- RunPoll 已在隔离的 `experiment/runpoll` worktree（版本 0.2.6）里完成实机验证，复用宿主已授权账号，全程不打印不落盘任何凭据；实验结束后宿主已恢复 v0.2.5 与 `maxStreamContinues=2`。
+- RunPoll 已在隔离的 `experiment/runpoll` worktree（实验版本号 0.2.6，与正式发版 0.2.6 无关）里完成实机验证，复用宿主已授权账号，全程不打印不落盘任何凭据；实验结束后宿主已恢复 v0.2.5 与 `maxStreamContinues=2`。

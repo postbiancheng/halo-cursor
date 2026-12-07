@@ -1,0 +1,14 @@
+host      : http://127.0.0.1:3065
+model     : cursor/auto  (maxStreamContinues=2)
+levels    : 1, 2, 4, 8
+
+  kind   n   ok  done  records  unique  wall_ms  verdict
+  chat   1    1      1         1      1/1     3940  PASS
+  chat   2    2      2       1+1      2/2     7775  PASS
+  chat   4    4      4   1+1+1+1      4/4    15111  PASS
+  chat   8    8      81+1+1+1+1+1+1+1      8/8    11762  PASS
+ usage   8    8      8       n/a      n/a       22  PASS
+
+first byte ms: p50=6823 p95=13807 max=13807
+
+CONCURRENCY PASS

@@ -1,0 +1,16 @@
+host   : http://127.0.0.1:3065
+model  : claude-sonnet-4-5
+cases  : numbered, fixed, code, markdown, multilingual, python
+
+PASS numbered     chars=  610 attempts= 1 continues= 0  40 consecutive lines
+PASS fixed        chars= 2883 attempts= 1 continues= 0  2865 chars between markers (minimum 1200)
+PASS code         chars=  520 attempts= 1 continues= 0  35 lines parse
+PASS markdown     chars= 6108 attempts= 1 continues= 0  1 fenced blocks, 10 headings
+PASS multilingual chars= 2087 attempts= 1 continues= 0  4 markers in order, none repeated
+PASS python       chars=  564 attempts= 1 continues= 0  31 lines balanced
+
+cases        : 6/6 verified
+continuation : 0 case(s) needed it, 0 verified afterwards
+upstream cuts: 0
+
+INTEGRITY PASS

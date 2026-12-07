@@ -1,4 +1,4 @@
-# 真实请求报告（累计至 0.2.5）
+# 真实请求报告（累计至 0.2.6）
 
 本报告记录整改后插件在**本机真实 Agent2API 宿主 + 真实 Cursor 账号**上的运行结果，不是模拟或桩数据。
 
@@ -363,6 +363,11 @@ SMOKE PASS
 - 历史证据：`requests` 表中 `client=deepseek-harness` 且 `provider=halo-cursor` 共 **227 次**，最近一次 2026-12-03 13:59，说明 DSH GUI → 宿主 → 本插件的链路本身可用。
 - **0.2.4 下的 DSH 桌面任务未在本次自动化里跑**：本机没有可脚本化的 `dsh` 命令行（`app.asar` 内无 CLI 入口），桌面 GUI 需要在模型选择器里人工切换。如实标为待人工验证，不用 OpenCode 的结果代替 DSH。
   人工验证只需一步：在 DSH 模型选择器里选 `agent2api/cursor/auto` 跑任意一次带工具的任务，再查 `requests` 表里 `client=deepseek-harness, provider=halo-cursor` 的新记录。
+- **0.2.6 补充（2026-12-07）**：用 DSH 子代理在隔离工程跑「多文件读取 → 代码修改 → 执行测试 → 按失败修复」链路两次：
+  - `/private/tmp/dsh-accept2`（初始 2 tests pass）：读四文件 → 在 `src/jsonlite.py` 新增 `to_query(pairs)`（key 升序、`urllib.parse.quote` 编码值、空 dict 返回 `""`）→ 补 3 个测试 → pytest **5 passed** → `to_query({'b':'2','a':'x y'})` 得 `a=x%20y&b=2`；磁盘内容已核验。该次经 `relay/gpt-5.6-sol-1m`，宿主 `requests` 记录 **`provider=halo-cursor`** → 有效 DSH 证据。
+  - `/private/tmp/dsh-accept`（同类任务，新增 `stdev` 并补测试，pytest 4 passed）：该次实际落到 **workbuddy** 渠道，**不算本插件证据**。
+  - **判定纪律**：DSH 验收是否有效必须先查宿主 `requests` 的 `provider` 字段，不能只看模型名——`relay/kimi-k3-1m` 进 trae、`relay/deepseek-v4.1-flash-1m` 有 66 次进 halo-cursor 但 36 次进 trae。
+  - 仍未在桌面端人工验收：长上下文会话、用户取消、多轮任务。
 
 
 ## 0.2.4 发布记录（2026-12-04 09:04）
@@ -465,3 +470,50 @@ SMOKE PASS
 ### 结论
 
 0.2.5 的五类修复在**发布出去的 CI 构建**上复验通过；远程 CI 从构建、单测、集成测试到发布一条龙走完，0.2.4 遗留的「远程 CI 未验证」不再存在。
+
+## 0.2.6 实测记录（2026-12-07）
+
+### 网络前提（与 0.2.5 最大的不同）
+
+0.2.5 的实测全部在**故障网络**下完成：本机出口对「客户端→服务端应用层上行静默约 30 秒」的连接执行回收（C-11）。
+网络修复后同一批探针复测：h1 SSE 零上行存活 300.12/300.11/300.01 s、`api2.cursor.sh` h2 无 PING 存活 300.50/300.52/300.52 s，
+30 秒回收**不再出现**。因此本节的所有数字都应在「正常网络」前提下阅读，不能与 0.2.5 的数字直接相减。
+
+### 原生单连接长流验收（`bash scripts/native-acceptance.sh`）
+
+`maxStreamContinues` 临时设 0，模型 `claude-opus-5-5`，每档 3 次。判定要求同时满足：插件 `attempts=1`、`continues=0`、
+宿主 `attempts=1`、`endReason=end_frame`、`partial=false`、输出完整、上游响应流实际持续达到目标时长。
+
+| 目标 | 结果 | 单连接 attemptMs（3 次） | 正文跨度 | 字符数 |
+| --- | --- | --- | --- | --- |
+| 40 s | 3/3 PASS | 64 195 / 68 821 / 75 758 ms | 58.2 / 61.1 / 69.8 s | 7 471 / 8 254 / 8 872 |
+| 60 s | 3/3 PASS | 76 642 / 89 537 / 80 111 ms | 70.9 / 81.8 / 69.9 s | 11 254 / 11 242 / 9 811 |
+| 120 s | 3/3 PASS | 148 364 / 172 337 / 145 607 ms | 133.6 / 156.6 / 138.2 s | 20 341 / 20 577 / 19 344 |
+| 300 s | 3/3 PASS | 308 367 / 443 808 / 388 097 ms | 287.2 / 433.2 / 373.2 s | 46 384 / 66 018 / 57 452 |
+| 4500 字任务 | 3/3 PASS | 123 098 / 102 027 / 98 226 ms | 110.4 / 80.1 / 76.3 s | 8 086 / 6 096 / 5 704 |
+
+全部 `status=200`、`finish=stop`、`partial=false`、`continues=0`、宿主 `attempts=1`。
+脚本结尾输出 `NATIVE ACCEPTANCE PASS`。**4500 字任务此前在续接上限 0/1/2/3/5 下都完不成，现在一次上游生成即可完成。**
+
+修复 N-16 后同脚本重跑（`results/native-acceptance-20261207-1618.log`，模型与参数同前）**15/15 PASS**：
+40 s `60 117 / 64 228 / 61 258 ms`、60 s `87 226 / 87 346 / 111 372 ms`、120 s `243 759 / 193 312 / 171 417 ms`、
+300 s `339 798 / 339 433 / 352 366 ms`、4500 字任务 `92 236 / 106 666 / 107 920 ms`；每次均 `pluginAttempts=1`、`continues=0`、
+`hostAttempts=1`、`endReason=end_frame`、`partial=False`、`status=200`、`finish=stop`。`maxStreamContinues` 由脚本自动恢复为 2。
+
+注意：这里的「通过」指**上游响应流持续达到目标时长且生成完整结束**，不是「客户端等够了时间」。
+模型提前自然结束的样本会被判为 `EARLY`（未覆盖目标时长），既不算通过也不算断流失败。
+
+### 工具批次误判修复（N-16）的实机验证
+
+| 验证 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `an undeclared tool is never invented`（`claude-sonnet-4-5`） | `partial=true`、`code=cursor_tool_batch_incomplete`、`finish=null` | `finish=stop`、`chars=19`、`partial=false` |
+| 工具调用套件 | 10 passed / 1 failed / 1 skipped | **11 passed / 0 failed / 1 skipped** |
+| 输出完整性 | 6/6 | 6/6（`INTEGRITY PASS`） |
+| 多模型矩阵 | 36/36 | 36/36（`MODEL MATRIX PASS`） |
+
+### 打包与安装
+
+`bash scripts/pack.sh` → `dist/agent2api-wasm-halo-cursor-0.2.6.zip`（233K，内含 `halo-cursor.wasm` 586 641 B、`pack.json`、`wasm.json`、`assets/`）。
+`POST /api/plugins/install`（`packB64` + `fileName`）装入宿主后 `/api/plugins` 显示 `version=0.2.6`、`enabled=true`、`host.ready=true`。
+本地打包不含 `.build-info`（由 CI 生成），跨平台 wasm 哈希差异见 0.2.5 一节的说明。

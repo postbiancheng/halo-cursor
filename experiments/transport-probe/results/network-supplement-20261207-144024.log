@@ -1,0 +1,26 @@
+== network baseline supplement (post egress fix) ==
+started 2026-12-07 14:40:24 CST
+default route iface: utun8
+exit egress: US California AS906 DMIT Cloud Services
+
+-- C2. WebSocket, client answers server pings, 300 s --
+ws.postman-echo.com            SURVIVED    300.09s down=      28B client_pings=  0 server_pings=  0 pongs=  0 tls=0.868s
+ws.postman-echo.com            SURVIVED    300.04s down=      28B client_pings=  0 server_pings=  0 pongs=  0 tls=0.850s
+ws.postman-echo.com            SURVIVED    300.10s down=      28B client_pings=  0 server_pings=  0 pongs=  0 tls=0.857s
+
+-- D2. large file download integrity, 50 MiB and 100 MiB --
+== 50MiB ==
+download chunk=262144  status=200 bytes=52428800 expected=52428800 declared=52428800 size_ok=True 108.78s 0.5MB/s sha256=fc733e3aa0f1fa7566166a7a70d623686a817aa470db6bc05e231a53781fdb63 alpn=http/1.1
+download chunk=8192    status=200 bytes=52428800 expected=52428800 declared=52428800 size_ok=True 110.57s 0.5MB/s sha256=fc733e3aa0f1fa7566166a7a70d623686a817aa470db6bc05e231a53781fdb63 alpn=http/1.1
+integrity 50MiB: MATCH (52428800 vs 52428800 bytes, size_ok=True)
+== 100MiB ==
+download chunk=262144  status=403 bytes=1 expected=104857600 declared=1 size_ok=False 0.16s 0.0MB/s sha256=5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9 alpn=http/1.1
+download chunk=8192    status=403 bytes=1 expected=104857600 declared=1 size_ok=False 0.16s 0.0MB/s sha256=5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9 alpn=http/1.1
+integrity 100MiB: MATCH (1 vs 1 bytes, size_ok=False)
+
+finished 2026-12-07 14:59:13 CST
+log: results/network-supplement-20261207-144024.log
+== 100MiB ==
+download chunk=262144  status=200 bytes=104857600 expected=104857600 declared=104857600 size_ok=True 216.34s 0.5MB/s sha256=20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e alpn=http/1.1
+download chunk=8192    status=200 bytes=104857600 expected=104857600 declared=104857600 size_ok=True 219.83s 0.5MB/s sha256=20492a4d0d84f8beb1767f6616229f85d44c2827b64bdbfb260ee12fa1109e0e alpn=http/1.1
+integrity 100MiB: MATCH (104857600 vs 104857600 bytes, size_ok=True)

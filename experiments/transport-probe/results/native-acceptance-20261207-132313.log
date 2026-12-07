@@ -1,0 +1,177 @@
+OK: plugin 0.2.5 ready
+OK: enabled halo-cursor account found
+OK: maxStreamContinues=0 (generation-level continuation disabled)
+
+model=claude-opus-5-5 targets=[40.0, 60.0, 120.0, 300.0] repeats=3
+
+=== native single-connection long stream (continuation disabled) ===
+
+-- target 40s run 1/3 --
+PROGRESS: 20.0s, 319 content deltas, 1938 chars
+PROGRESS: 40.1s, 716 content deltas, 4572 chars
+PROGRESS: 60.1s, 1114 content deltas, 7216 chars
+   PASS span=58.2s attemptMs=64195 headMs=3563 chars=7471 deltas=1168 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 40s run 2/3 --
+PROGRESS: 20.0s, 296 content deltas, 1799 chars
+PROGRESS: 40.0s, 692 content deltas, 4711 chars
+PROGRESS: 60.1s, 1090 content deltas, 7626 chars
+   PASS span=61.1s attemptMs=68821 headMs=4265 chars=8254 deltas=1236 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 40s run 3/3 --
+PROGRESS: 20.0s, 314 content deltas, 2081 chars
+PROGRESS: 40.0s, 712 content deltas, 4595 chars
+PROGRESS: 60.1s, 1108 content deltas, 7244 chars
+   PASS span=69.8s attemptMs=75758 headMs=3448 chars=8872 deltas=1396 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 60s run 1/3 --
+PROGRESS: 20.0s, 320 content deltas, 2695 chars
+PROGRESS: 40.1s, 717 content deltas, 5741 chars
+PROGRESS: 60.1s, 1117 content deltas, 9185 chars
+   PASS span=70.9s attemptMs=76642 headMs=3549 chars=11254 deltas=1417 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 60s run 2/3 --
+PROGRESS: 20.0s, 287 content deltas, 2010 chars
+PROGRESS: 40.1s, 686 content deltas, 4846 chars
+PROGRESS: 60.1s, 1084 content deltas, 7948 chars
+PROGRESS: 80.2s, 1482 content deltas, 10497 chars
+   PASS span=81.8s attemptMs=89537 headMs=3740 chars=11242 deltas=1642 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 60s run 3/3 --
+PROGRESS: 20.0s, 240 content deltas, 1266 chars
+PROGRESS: 40.1s, 633 content deltas, 4303 chars
+PROGRESS: 60.1s, 1025 content deltas, 7218 chars
+PROGRESS: 80.1s, 1400 content deltas, 9811 chars
+   PASS span=69.9s attemptMs=80111 headMs=3915 chars=9811 deltas=1400 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 120s run 1/3 --
+PROGRESS: 20.0s, 149 content deltas, 749 chars
+PROGRESS: 40.1s, 549 content deltas, 3863 chars
+PROGRESS: 60.1s, 946 content deltas, 7469 chars
+PROGRESS: 80.1s, 1343 content deltas, 10530 chars
+PROGRESS: 100.2s, 1743 content deltas, 14005 chars
+PROGRESS: 120.2s, 2142 content deltas, 16975 chars
+PROGRESS: 140.2s, 2536 content deltas, 19683 chars
+   PASS span=133.6s attemptMs=148364 headMs=3306 chars=20341 deltas=2674 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 120s run 2/3 --
+PROGRESS: 20.0s, 126 content deltas, 499 chars
+PROGRESS: 40.1s, 523 content deltas, 3389 chars
+PROGRESS: 60.1s, 920 content deltas, 6637 chars
+PROGRESS: 80.1s, 1317 content deltas, 9171 chars
+PROGRESS: 100.2s, 1714 content deltas, 12077 chars
+PROGRESS: 120.2s, 2112 content deltas, 15197 chars
+PROGRESS: 140.3s, 2508 content deltas, 17755 chars
+PROGRESS: 160.3s, 2905 content deltas, 19686 chars
+   PASS span=156.6s attemptMs=172337 headMs=3743 chars=20577 deltas=3117 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 120s run 3/3 --
+PROGRESS: 20.0s, 300 content deltas, 1757 chars
+PROGRESS: 40.0s, 694 content deltas, 4447 chars
+PROGRESS: 60.1s, 1092 content deltas, 8073 chars
+PROGRESS: 80.1s, 1491 content deltas, 10346 chars
+PROGRESS: 100.2s, 1888 content deltas, 13994 chars
+PROGRESS: 120.2s, 2286 content deltas, 16639 chars
+PROGRESS: 140.2s, 2682 content deltas, 18962 chars
+   PASS span=138.2s attemptMs=145607 headMs=3590 chars=19344 deltas=2759 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 300s run 1/3 --
+PROGRESS: 20.0s, 31 content deltas, 124 chars
+PROGRESS: 40.0s, 428 content deltas, 2531 chars
+PROGRESS: 60.0s, 828 content deltas, 6435 chars
+PROGRESS: 80.0s, 1224 content deltas, 9771 chars
+PROGRESS: 100.0s, 1623 content deltas, 13938 chars
+PROGRESS: 120.0s, 2021 content deltas, 16583 chars
+PROGRESS: 140.1s, 2421 content deltas, 20037 chars
+PROGRESS: 160.1s, 2818 content deltas, 23544 chars
+PROGRESS: 180.1s, 3214 content deltas, 27287 chars
+PROGRESS: 200.2s, 3614 content deltas, 31004 chars
+PROGRESS: 220.2s, 4012 content deltas, 34500 chars
+PROGRESS: 240.2s, 4410 content deltas, 37615 chars
+PROGRESS: 260.3s, 4800 content deltas, 40376 chars
+PROGRESS: 280.3s, 5200 content deltas, 43447 chars
+PROGRESS: 300.4s, 5597 content deltas, 45744 chars
+   PASS span=287.2s attemptMs=308367 headMs=3341 chars=46384 deltas=5723 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 300s run 2/3 --
+PROGRESS: 20.0s, 252 content deltas, 1134 chars
+PROGRESS: 40.1s, 646 content deltas, 4006 chars
+PROGRESS: 60.1s, 1047 content deltas, 6594 chars
+PROGRESS: 80.1s, 1443 content deltas, 10715 chars
+PROGRESS: 100.1s, 1839 content deltas, 14702 chars
+PROGRESS: 120.1s, 2235 content deltas, 18092 chars
+PROGRESS: 140.2s, 2631 content deltas, 21568 chars
+PROGRESS: 160.2s, 3026 content deltas, 24027 chars
+PROGRESS: 180.2s, 3421 content deltas, 27156 chars
+PROGRESS: 200.2s, 3818 content deltas, 30233 chars
+PROGRESS: 220.2s, 4216 content deltas, 33611 chars
+PROGRESS: 240.3s, 4609 content deltas, 36528 chars
+PROGRESS: 260.3s, 5008 content deltas, 39743 chars
+PROGRESS: 280.3s, 5405 content deltas, 44006 chars
+PROGRESS: 300.3s, 5804 content deltas, 46665 chars
+PROGRESS: 320.4s, 6205 content deltas, 50249 chars
+PROGRESS: 340.4s, 6603 content deltas, 53070 chars
+PROGRESS: 360.4s, 6999 content deltas, 56080 chars
+PROGRESS: 380.5s, 7393 content deltas, 58413 chars
+PROGRESS: 400.5s, 7787 content deltas, 60944 chars
+PROGRESS: 420.6s, 8188 content deltas, 63792 chars
+PROGRESS: 440.6s, 8579 content deltas, 65927 chars
+   PASS span=433.2s attemptMs=443808 headMs=4303 chars=66018 deltas=8600 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 300s run 3/3 --
+PROGRESS: 20.0s, 208 content deltas, 984 chars
+PROGRESS: 40.0s, 606 content deltas, 3343 chars
+PROGRESS: 60.0s, 1004 content deltas, 6642 chars
+PROGRESS: 80.0s, 1402 content deltas, 10800 chars
+PROGRESS: 100.1s, 1802 content deltas, 14029 chars
+PROGRESS: 120.1s, 2199 content deltas, 17919 chars
+PROGRESS: 140.1s, 2598 content deltas, 20397 chars
+PROGRESS: 160.1s, 2997 content deltas, 23689 chars
+PROGRESS: 180.1s, 3396 content deltas, 27237 chars
+PROGRESS: 200.1s, 3793 content deltas, 30498 chars
+PROGRESS: 220.2s, 4191 content deltas, 34690 chars
+PROGRESS: 240.2s, 4589 content deltas, 37961 chars
+PROGRESS: 260.2s, 4984 content deltas, 41215 chars
+PROGRESS: 280.2s, 5380 content deltas, 44266 chars
+PROGRESS: 300.3s, 5778 content deltas, 47344 chars
+PROGRESS: 320.3s, 6173 content deltas, 49890 chars
+PROGRESS: 340.4s, 6572 content deltas, 52708 chars
+PROGRESS: 360.4s, 6968 content deltas, 54968 chars
+PROGRESS: 380.4s, 7365 content deltas, 57197 chars
+   PASS span=373.2s attemptMs=388097 headMs=3672 chars=57452 deltas=7423 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+=== long single-generation task (4500 chars) ===
+
+-- long task run 1/3 --
+PROGRESS: 20.0s, 192 content deltas, 653 chars
+PROGRESS: 40.1s, 589 content deltas, 2059 chars
+PROGRESS: 60.1s, 977 content deltas, 3526 chars
+PROGRESS: 80.1s, 1367 content deltas, 5026 chars
+PROGRESS: 100.1s, 1754 content deltas, 6475 chars
+PROGRESS: 120.2s, 2145 content deltas, 7970 chars
+   PASS span=110.4s attemptMs=123098 headMs=3706 chars=8086 deltas=2174 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 textChars=8086 meetsTargetChars=True
+
+-- long task run 2/3 --
+PROGRESS: 20.7s, 0 content deltas, 0 chars
+PROGRESS: 40.7s, 418 content deltas, 1612 chars
+PROGRESS: 60.8s, 806 content deltas, 3134 chars
+PROGRESS: 80.8s, 1197 content deltas, 4653 chars
+PROGRESS: 102.1s, 1587 content deltas, 6096 chars
+   PASS span=80.1s attemptMs=102027 headMs=4443 chars=6096 deltas=1587 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 textChars=6096 meetsTargetChars=True
+
+-- long task run 3/3 --
+PROGRESS: 20.0s, 0 content deltas, 0 chars
+PROGRESS: 40.1s, 410 content deltas, 1513 chars
+PROGRESS: 60.2s, 795 content deltas, 3020 chars
+PROGRESS: 80.3s, 1189 content deltas, 4571 chars
+   PASS span=76.3s attemptMs=98226 headMs=3761 chars=5704 deltas=1506 finish='stop' pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 textChars=5704 meetsTargetChars=True
+OK: maxStreamContinues restored to 2
+
+=== verdict ===
+40s: 3/3 PASS ['PASS', 'PASS', 'PASS']
+60s: 3/3 PASS ['PASS', 'PASS', 'PASS']
+120s: 3/3 PASS ['PASS', 'PASS', 'PASS']
+300s: 3/3 PASS ['PASS', 'PASS', 'PASS']
+long 4500-char task: 3/3 PASS
+
+NATIVE ACCEPTANCE PASS: every target ran on one upstream connection, with no continuation and no host retry.

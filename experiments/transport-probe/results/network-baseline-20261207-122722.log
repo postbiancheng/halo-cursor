@@ -1,0 +1,8 @@
+== network baseline (post egress fix) ==
+started 2026-12-07 12:27:23 CST
+default route iface: utun8
+exit egress: US California AS906 DMIT Cloud Services
+
+-- A. HTTP/1.1 SSE, no upstream bytes, 300 s --
+stream.wikimedia.org               EOF       since_req=151.26s down=   5982167B bumps=  0 alpn=http/1.1 tcp=0.006s tls=0.858s
+stream.wikimedia.org               SURVIVED  since_req=300.10s down=  12119519B bumps=  0 alpn=http/1.1 tcp=0.006s tls=1.001s

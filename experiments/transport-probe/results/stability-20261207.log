@@ -1,0 +1,57 @@
+host        : http://127.0.0.1:3065
+model       : cursor/auto
+scale       : short=100 long=20 concurrency=4 maxRequests=1000 longSeconds=40
+budget      : 1000 client request(s) max; upstream requests are not bounded by this
+
+  short 10/100
+  short 20/100
+  short 30/100
+  short 40/100
+  short 50/100
+  short 60/100
+  short 70/100
+  short 80/100
+  short 90/100
+  short 100/100
+  long 1/20 ms=65305 attempts=1 continues=0 endReason=end_frame
+  long 2/20 ms=71258 attempts=1 continues=0 endReason=end_frame
+  long 3/20 ms=55415 attempts=1 continues=0 endReason=end_frame
+  long 4/20 ms=56124 attempts=1 continues=0 endReason=end_frame
+  long 5/20 ms=48989 attempts=1 continues=0 endReason=end_frame
+  long 6/20 ms=51835 attempts=1 continues=0 endReason=end_frame
+  long 7/20 ms=55784 attempts=1 continues=0 endReason=end_frame
+  long 8/20 ms=56450 attempts=1 continues=0 endReason=end_frame
+  long 9/20 ms=53230 attempts=1 continues=0 endReason=end_frame
+  long 10/20 ms=55157 attempts=1 continues=0 endReason=end_frame
+  long 11/20 ms=49481 attempts=1 continues=0 endReason=end_frame
+  long 12/20 ms=72943 attempts=1 continues=0 endReason=end_frame
+  long 13/20 ms=60508 attempts=1 continues=0 endReason=end_frame
+  long 14/20 ms=53839 attempts=1 continues=0 endReason=end_frame
+  long 15/20 ms=53862 attempts=1 continues=0 endReason=end_frame
+  long 16/20 ms=31935 attempts=1 continues=0 endReason=end_frame
+  long 17/20 ms=37042 attempts=1 continues=0 endReason=end_frame
+  long 18/20 ms=28506 attempts=1 continues=0 endReason=end_frame
+  long 19/20 ms=32890 attempts=1 continues=0 endReason=end_frame
+  long 20/20 ms=45479 attempts=1 continues=0 endReason=end_frame
+
+phase        n   tasks  ttft50 ttft95    ms50    ms95  attempts   cut replays contin  repair  res
+short       100   97.0%   7904  21803    9539   27061        97     0       0      0     n/a     0
+burst        20  100.0%  26257  38432   27543   39641        20     0       0      0     n/a     0
+long         20  100.0%  18989  42766   53862   72943        20     0       0      0     n/a     0
+
+task success: 137/140 (97.9%)
+first try   : 137/140 (97.9%) succeeded on one upstream attempt
+ttft        : p50=10532ms p95=34544ms
+continuation: triggered 0/140, repaired 0/0
+upstream cuts: 0 across 0/140 requests
+replays      : 0 (attempts that reached the caller with nothing)
+requests     : client=140 upstream=137 (0.98 upstream per client request)
+extra tokens : input=0 output=0 (spent on recovery, not on the answer)
+cooldown     : 3 host wait(s), 124500ms excluded from provider latency
+extra requests: credential refreshes=0 max-mode switches=0
+account quota: available -0.059 (Cursor Models -0.059pp, Other Models -1.836pp) - measured from the account snapshot, which the host caches
+resource     : 0 limit hits
+errors       : {"ok":137,"cursor_capacity":3}
+
+failed tasks (first 5): short:cursor_capacity:-, short:cursor_capacity:-, short:cursor_capacity:-
+STABILITY: 3 task(s) did not complete

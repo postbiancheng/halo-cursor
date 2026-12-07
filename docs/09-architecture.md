@@ -60,7 +60,7 @@ POST conversation(body)
 | `ConversationState` | 整次生成（跨尝试） | `text`/`reasoning` 累积全文，`continued_from`/`reasoning_from` 是已回填边界；`pending()` 只返回增量 |
 | `AttemptState` | 单次上游请求 | 首包计时、流空闲计时、心跳计数、`seq`、`received_bytes` 全部随尝试重建；`responded` 记录「上游有非心跳消息」，防止工具事件流被首包超时误杀 |
 | `RecoveryState` | 整次生成 | `continues` 与 `attempts` 分别受 `max_continues`、`max_attempts` 约束；`body_allows` 防止续接撑爆请求体 |
-| `ToolCallState` | 整次生成 | `expected` 来自上游声明；只有 `expected > 0 && satisfied == expected` 才算就绪，静默永不收尾 |
+| `ToolCallState` | 整次生成 | `expected` 来自上游声明；只有 `expected > 0 && satisfied == expected` 才算就绪，静默永不收尾。`satisfied` 由「已交付的调用 + 已拒绝的调用 + 上游用字段 3 显式结束且未交付的调用」组成并去重；`closes_turn()` 额外要求「本轮确实交付或拒绝过调用」，因此**纯被上游放弃的批次不会提前结束回合**（0.2.6） |
 | `UsageState` | 整次生成 | 各段用量累加；`prompt = input.max(cache_read + cache_write)` |
 
 **为什么必须分开**：0.1.13 把首包计时放在跨尝试共享的 `StreamOut.started` 上，导致续写后的新请求永远不会触发首包超时（P0-01）。把「整次生成」与「单次尝试」分开后，这类错误在类型层面就写不出来。

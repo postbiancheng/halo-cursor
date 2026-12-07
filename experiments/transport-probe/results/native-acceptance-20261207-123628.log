@@ -1,0 +1,57 @@
+OK: plugin 0.2.5 ready
+OK: enabled halo-cursor account found
+OK: maxStreamContinues=0 (generation-level continuation disabled)
+
+model=cursor/auto targets=[40.0, 60.0, 120.0, 300.0] repeats=1
+
+=== native single-connection long stream (continuation disabled) ===
+
+-- target 40s run 1/1 --
+PROGRESS: 20.0s, 762 content deltas, 1330 chars
+PROGRESS: 40.0s, 1892 content deltas, 3245 chars
+   PASS span=49.2s attemptMs=58401 headMs=1715 chars=4878 deltas=2927 pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 60s run 1/1 --
+PROGRESS: 20.0s, 710 content deltas, 1233 chars
+PROGRESS: 40.0s, 1883 content deltas, 3272 chars
+PROGRESS: 60.0s, 3076 content deltas, 5145 chars
+PROGRESS: 80.1s, 4196 content deltas, 6953 chars
+   PASS span=74.8s attemptMs=85918 headMs=1608 chars=7367 deltas=4462 pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200
+
+-- target 120s run 1/1 --
+PROGRESS: 20.2s, 752 content deltas, 1282 chars
+PROGRESS: 40.2s, 1962 content deltas, 3626 chars
+PROGRESS: 60.2s, 3151 content deltas, 5738 chars
+PROGRESS: 80.2s, 4299 content deltas, 7621 chars
+   EARLY span=78.1s attemptMs=86905 headMs=1701 chars=8166 deltas=4627 pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 -> the model finished after 86.9s of one connection
+
+-- target 300s run 1/1 --
+PROGRESS: 20.0s, 651 content deltas, 1170 chars
+PROGRESS: 40.0s, 1952 content deltas, 3566 chars
+PROGRESS: 60.1s, 3287 content deltas, 5991 chars
+PROGRESS: 80.1s, 4562 content deltas, 8351 chars
+PROGRESS: 100.1s, 5841 content deltas, 10563 chars
+PROGRESS: 120.1s, 7185 content deltas, 12735 chars
+PROGRESS: 140.1s, 8499 content deltas, 15057 chars
+PROGRESS: 160.1s, 9521 content deltas, 16880 chars
+PROGRESS: 180.1s, 10606 content deltas, 18664 chars
+   EARLY span=176.5s attemptMs=187725 headMs=1737 chars=19284 deltas=10997 pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 -> the model finished after 187.7s of one connection
+
+=== long single-generation task (4500 chars) ===
+
+-- long task run 1/1 --
+PROGRESS: 20.0s, 508 content deltas, 729 chars
+PROGRESS: 40.0s, 1425 content deltas, 2088 chars
+PROGRESS: 60.1s, 2364 content deltas, 3441 chars
+
+NATIVE ACCEPTANCE INCOMPLETE: at least one target was not covered by one healthy upstream connection.
+   PASS span=65.8s attemptMs=76901 headMs=1751 chars=4537 deltas=3143 pluginAttempts=1 continues=0 endReason='end_frame' partial=False hostAttempts=1 status=200 textChars=4537 meetsTargetChars=True
+OK: maxStreamContinues restored to 2
+
+=== verdict ===
+40s: 1/1 PASS ['PASS']
+60s: 1/1 PASS ['PASS']
+120s: 0/1 PASS ['EARLY']
+300s: 0/1 PASS ['EARLY']
+long 4500-char task: 1/1 PASS
+exit=3

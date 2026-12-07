@@ -183,3 +183,46 @@ PATCH /api/plugins/provider-settings {"provider":"halo-cursor","revision":<rev>,
 ```
 
 **纪律**：只有「禁用续接后 end_frame 且时长达到目标」才算解决；不得靠加续接次数、改测试预期或延长客户端超时来凑。
+
+## 已完成：出口修复后的复测（2026-12-07 14:06 起）
+
+用户侧网络出口问题解决后（代理客户端仍是 Surge 6.12.0、默认路由仍是 utun8、系统代理仍是 127.0.0.1:6152，**配置未变**），
+用同一批探针重跑，结论反转：
+
+| 组 | 场景 | 修复前（Surge） | 修复后 |
+| --- | --- | --- | --- |
+| A | h1 SSE 零上行 300 s ×3 | EOF 30.26 / 30.01 / 30.01 s | **SURVIVED 300.12 / 300.11 / 300.01 s**（down 13.8 / 13.2 / 12.2 MB） |
+| B | api2.cursor.sh h2 无 PING（acks-only）300 s ×3 | EOF 30.22 s ×3 | **SURVIVED 300.50 / 300.52 / 300.52 s**（pings=0） |
+| C | WS `WS_NO_PONG=1`（客户端一字节不发）300 s ×3 | EOF 29.60 / 29.62 / 29.65 s | EOF 31.99 / 32.01 / 32.02 s |
+| C2 | WS 正常回 pong 300 s ×3 | — | **SURVIVED 300.09 / 300.04 / 300.10 s**（server_pings=0） |
+
+**C 组的 32 s EOF 不是出口策略**：C2 组证明该回声服务器本身不发 ping，32 s 是它自己的空闲策略；
+客户端回不回 pong 在这一组里不构成变量，故 C 组不能作为出口判据。A/B 两组才是出口判据。
+
+大文件完整性（`probes/probe_download.py`，同 URL 用 262144 与 8192 两种分块各下一次，字节数与 SHA-256 双重比对）：
+
+| 档 | 结果 | 字节数 | SHA-256 |
+| --- | --- | --- | --- |
+| 10 MiB | MATCH | 10 485 760 | `dd2881660e1039ab…` |
+| 50 MiB | MATCH | 52 428 800 | `fc733e3aa0f1fa75…` |
+| 100 MiB | MATCH | 104 857 600 | `20492a4d0d84f8be…` |
+
+100 MiB 首跑时 `speed.cloudflare.com` 返回 **HTTP 403 + 1 字节错误体**；脚本原判据「两次哈希一致即 MATCH」会把两个等长截断误报为完整，
+已修为 `ok = same and ok_a and ok_b`，任一截断输出 `SHORT/ERROR-BODY`。换 `https://proof.ovh.net/files/100Mb.dat` 后通过。
+
+**正式插件原生验收**（v0.2.5，`maxStreamContinues=0`，`bash scripts/native-acceptance.sh`，每档 3 次）：
+
+| 目标 | 结果 | 单连接 attemptMs |
+| --- | --- | --- |
+| 40 s | 3/3 PASS | 64 195 / 68 821 / 75 758 ms |
+| 60 s | 3/3 PASS | 76 642 / 89 537 / 80 111 ms |
+| 120 s | 3/3 PASS | 148 364 / 172 337 / 145 607 ms |
+| 300 s | 3/3 PASS | 308 367 / 443 808 / 388 097 ms |
+| 4500 字任务 | 3/3 PASS | 123 098 / 102 027 / 98 226 ms |
+
+全部 `pluginAttempts=1`、`continues=0`、`hostAttempts=1`、`endReason='end_frame'`、`partial=False`。
+**C-11 在当前网络下关闭为「已消失」**，历史取证全部保留在本目录。
+
+原始日志：`results/network-baseline-20261207-140609.log`、`results/network-supplement-20261207-144024.log`、
+`results/native-acceptance-20261207-132313.log`、`results/native-acceptance-20261207-1618.log`（0.2.6 重跑）。
+

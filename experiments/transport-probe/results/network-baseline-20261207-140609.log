@@ -1,0 +1,50 @@
+== network baseline (post egress fix) ==
+started 2026-12-07 14:06:09 CST
+default route iface: utun8
+exit egress: US California AS906 DMIT Cloud Services
+
+-- A. HTTP/1.1 SSE, no upstream bytes, 300 s --
+stream.wikimedia.org               SURVIVED  since_req=300.12s down=  13756551B bumps=  0 alpn=http/1.1 tcp=0.007s tls=0.880s
+stream.wikimedia.org               SURVIVED  since_req=300.11s down=  13187958B bumps=  0 alpn=http/1.1 tcp=0.006s tls=0.888s
+stream.wikimedia.org               SURVIVED  since_req=300.01s down=  12247908B bumps=  0 alpn=http/1.1 tcp=0.007s tls=0.893s
+
+-- B. HTTP/2 long connection, api2.cursor.sh, no PING, 300 s --
+api2.cursor.sh         /              acks-only   300.50s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only   300.52s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only   300.52s down=        0B pings=  0 status=b'200' alpn=h2
+
+-- C. WebSocket, client sends nothing (WS_NO_PONG=1), 300 s --
+ws.postman-echo.com            EOF          31.99s down=       2B client_pings=  0 server_pings=  1 pongs=  1 tls=0.859s
+ws.postman-echo.com            EOF          32.01s down=       2B client_pings=  0 server_pings=  1 pongs=  1 tls=0.817s
+ws.postman-echo.com            EOF          32.02s down=       2B client_pings=  0 server_pings=  1 pongs=  1 tls=0.858s
+
+-- D. large file download integrity --
+== 10MiB ==
+download chunk=262144  status=200 bytes=10000000 expected=10000000 declared=10000000 size_ok=True 19.66s 0.5MB/s sha256=dd2881660e1039abe3380e6563cea3cd323487fa8e7c99b49d75a8f298617b51 alpn=http/1.1
+download chunk=8192    status=200 bytes=10000000 expected=10000000 declared=10000000 size_ok=True 20.15s 0.5MB/s sha256=dd2881660e1039abe3380e6563cea3cd323487fa8e7c99b49d75a8f298617b51 alpn=http/1.1
+integrity 10MiB: MATCH (10000000 vs 10000000 bytes, size_ok=True)
+== 10MiB ==
+download chunk=262144  status=200 bytes=10000000 expected=10000000 declared=10000000 size_ok=True 20.28s 0.5MB/s sha256=dd2881660e1039abe3380e6563cea3cd323487fa8e7c99b49d75a8f298617b51 alpn=http/1.1
+Traceback (most recent call last):
+  File "/Users/yuanzhen/Desktop/Spaces/agent2api-plugin/halo-cursor/experiments/transport-probe/probes/probe_download.py", line 145, in <module>
+    sys.exit(main())
+  File "/Users/yuanzhen/Desktop/Spaces/agent2api-plugin/halo-cursor/experiments/transport-probe/probes/probe_download.py", line 131, in main
+    b, ok_b = one(url, 8192, expected)
+  File "/Users/yuanzhen/Desktop/Spaces/agent2api-plugin/halo-cursor/experiments/transport-probe/probes/probe_download.py", line 97, in one
+    r = download(url, chunk)
+  File "/Users/yuanzhen/Desktop/Spaces/agent2api-plugin/halo-cursor/experiments/transport-probe/probes/probe_download.py", line 37, in download
+    ss = ctx.wrap_socket(raw, server_hostname=host)
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/ssl.py", line 500, in wrap_socket
+    return self.sslsocket_class._create(
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/ssl.py", line 1069, in _create
+    self.do_handshake()
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/ssl.py", line 1338, in do_handshake
+    self._sslobj.do_handshake()
+ssl.SSLEOFError: EOF occurred in violation of protocol (_ssl.c:1129)
+== 10MiB ==
+download chunk=262144  status=200 bytes=10000000 expected=10000000 declared=10000000 size_ok=True 19.74s 0.5MB/s sha256=dd2881660e1039abe3380e6563cea3cd323487fa8e7c99b49d75a8f298617b51 alpn=http/1.1
+download chunk=8192    status=200 bytes=10000000 expected=10000000 declared=10000000 size_ok=True 19.45s 0.5MB/s sha256=dd2881660e1039abe3380e6563cea3cd323487fa8e7c99b49d75a8f298617b51 alpn=http/1.1
+integrity 10MiB: MATCH (10000000 vs 10000000 bytes, size_ok=True)
+
+finished 2026-12-07 14:39:42 CST
+log: results/network-baseline-20261207-140609.log

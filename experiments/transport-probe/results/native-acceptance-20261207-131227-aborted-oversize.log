@@ -1,0 +1,40 @@
+OK: plugin 0.2.5 ready
+OK: enabled halo-cursor account found
+OK: maxStreamContinues=0 (generation-level continuation disabled)
+
+model=claude-opus-5-5 targets=[40.0, 60.0, 120.0, 300.0] repeats=3
+
+=== native single-connection long stream (continuation disabled) ===
+
+-- target 40s run 1/3 --
+PROGRESS: 21.2s, 0 content deltas, 0 chars
+PROGRESS: 42.3s, 0 content deltas, 0 chars
+PROGRESS: 64.0s, 0 content deltas, 0 chars
+PROGRESS: 84.1s, 0 content deltas, 0 chars
+PROGRESS: 105.1s, 0 content deltas, 0 chars
+PROGRESS: 125.7s, 0 content deltas, 0 chars
+PROGRESS: 146.1s, 0 content deltas, 0 chars
+PROGRESS: 167.2s, 0 content deltas, 0 chars
+PROGRESS: 187.9s, 0 content deltas, 0 chars
+PROGRESS: 208.7s, 0 content deltas, 0 chars
+PROGRESS: 229.6s, 0 content deltas, 0 chars
+PROGRESS: 250.9s, 0 content deltas, 0 chars
+PROGRESS: 272.0s, 0 content deltas, 0 chars
+PROGRESS: 292.9s, 0 content deltas, 0 chars
+PROGRESS: 312.9s, 207 content deltas, 2394 chars
+PROGRESS: 332.9s, 607 content deltas, 9102 chars
+PROGRESS: 352.9s, 1006 content deltas, 15887 chars
+PROGRESS: 372.9s, 1406 content deltas, 23409 chars
+PROGRESS: 393.0s, 1803 content deltas, 30506 chars
+PROGRESS: 413.0s, 2208 content deltas, 37789 chars
+PROGRESS: 433.1s, 2608 content deltas, 45430 chars
+PROGRESS: 453.1s, 3007 content deltas, 49893 chars
+PROGRESS: 473.1s, 3405 content deltas, 51838 chars
+PROGRESS: 493.2s, 3800 content deltas, 53835 chars
+PROGRESS: 513.2s, 4198 content deltas, 55770 chars
+PROGRESS: 533.2s, 4597 content deltas, 57877 chars
+PROGRESS: 553.3s, 4994 content deltas, 59873 chars
+PROGRESS: 573.3s, 5391 content deltas, 61959 chars
+PROGRESS: 593.4s, 5790 content deltas, 63902 chars
+PROGRESS: 613.4s, 6185 content deltas, 65894 chars
+PROGRESS: 633.4s, 6583 content deltas, 68199 chars

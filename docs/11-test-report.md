@@ -1,10 +1,10 @@
-# 测试报告（0.2.5）
+# 测试报告（0.2.6）
 
 ## 一、总览
 
 | 层级 | 数量 | 结果 | 命令 |
 | --- | --- | --- | --- |
-| Rust 单元测试 | 143 | 全通过 | `cargo test --locked --all-targets` |
+| Rust 单元测试 | 148 | 全通过 | `cargo test --locked --all-targets` |
 | WASM 集成测试 | 87 | 全通过 | `node --test tests/forward-wasm.mjs`（先 `cargo build --locked --release --target wasm32-unknown-unknown`） |
 | 格式检查 | — | 通过 | `cargo fmt --all -- --check` |
 | 静态检查（host） | — | 0 warning | `cargo clippy --locked --all-targets -- -D warnings` |
@@ -16,16 +16,17 @@
 | 多模型矩阵 | 17 个模型/配置 × 3–5 任务 | 全通过（§4.4） | `node scripts/model-matrix.mjs` |
 | 长期稳定性 | 32 请求（20 短 + 4 并发 + 8 长） | 31/32 = 96.9% | `node scripts/stability-test.mjs` |
 | 并发 | 1/2/4/8 并发 + 8 并发用量查询 | 通过 | `node scripts/concurrency-test.mjs` |
-| 长流冒烟 | 原生 1 目标 + 续接 1 段 | 原生如实报「未达成」 | `./scripts/smoke-local.sh` |
+| 长流冒烟 | 原生 1 目标 + 续接 1 段 | 原生如实报「未达成」（0.2.5 基线，故障网络）；0.2.6 网络恢复后见 §4.10 | `./scripts/smoke-local.sh` |
+| 原生单连接长流验收 | 40/60/120/300 s ×3 + 4500 字 ×3 | **12/12 PASS**（0.2.6） | `bash scripts/native-acceptance.sh` |
 | 客户端版本对照 | 3 个 `x-cursor-client-version` × 2 次 | 见 §4.7 | `node scripts/version-probe.mjs` |
 
-各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；0.2.3 为 113 / 81；0.2.4 为 136 / 83；**0.2.5 为 143 / 87**。
+各版本基线：0.1.13 为 14 / 1；0.2.0 为 45 / 43；0.2.1 为 62 / 45；0.2.2 为 83 / 64；0.2.3 为 113 / 81；0.2.4 为 136 / 83；0.2.5 为 143 / 87；**0.2.6 为 148 / 87**。
 
-## 二、单元测试分布（143）
+## 二、单元测试分布（148）
 
 | 模块 | 数量 | 覆盖重点 |
 | --- | --- | --- |
-| `src/stream.rs` | 38 | 六类期限独立、结束判定全分支、续接预算与退避、结构化输出禁续接、零产出重启、仅推理转续接、工具批语义、用量下限 |
+| `src/stream.rs` | 43 | 六类期限独立、结束判定全分支、续接预算与退避、结构化输出禁续接、零产出重启、仅推理转续接、工具批语义、用量下限 |
 | `src/resume.rs` | 18 | 跨增量/跨帧去重、中文与 UTF-8 边界、字节与字符双下限、合法重复不被删、超窗口内容宁可多输出、持有到期释放、`flush` 不丢正文、`dropped` 计数 |
 | `src/stop.rs` | 16 | 最早停止位置（含未完成的长标记）、重叠与前缀标记、跨增量、Unicode 字符边界、flush 释放未完成候选 |
 | `src/errors.rs` | 9 | retry-after、鉴权/额度/内容分类、宿主四变体映射（`host_kind`/`host_view`）、gRPC 名字映射 |
@@ -61,6 +62,8 @@
 ### 4.1 真实工具调用（`scripts/tool-call-test.mjs`，`cursor/auto`）
 
 **11 通过 / 0 失败 / 1 跳过**（0.2.2 基线同为 11/0/1，本轮无回归）。工具全部无副作用（只回显入参），不落盘 prompt 与参数。
+
+> 0.2.6 说明：这一项此前在 `cursor/auto` 上稳定失败（`an undeclared tool is never invented`），根因是插件侧 N-16（上游用字段 3 声明「该调用已结束」时被旧守卫丢弃），不是模型问题——同一提示在 `claude-sonnet-4-5` 上复现 3/3，修复后 3/3 通过。0.2.6 的回归用 `HALO_CURSOR_TOOL_MODEL=claude-sonnet-4-5` 跑，结果同为 11/0/1，原失败项现为 `status=200 calls=0 finish="stop" chars=19`。
 
 | 用例 | 结果 |
 | --- | --- |
@@ -166,6 +169,36 @@ GPT 家族的上游 id 里带换行，对外显示为 `halo_id_<hex>`（N-10 的
 插件 `attempts=1`、`continues=0`、无插件超时、宿主未重试 → 脚本记 `UNMET` 并以退出码 3 报 `SMOKE INCOMPLETE`，不打印通过。
 续接段（`maxStreamContinues=2`）：继续输出到 `end_frame`，客户端拿到完整回复。
 
+### 4.10 原生单连接长流验收（`bash scripts/native-acceptance.sh`，0.2.6，网络恢复后）
+
+`maxStreamContinues` 临时设 0，模型 `claude-opus-5-5`，每档 3 次。判定同时要求：插件 `attempts=1`、`continues=0`、
+宿主 `attempts=1`、`endReason=end_frame`、`partial=false`、输出完整、**上游响应流实际持续达到目标时长**。
+
+| 目标 | 结果 | 单连接 attemptMs（3 次） | 正文跨度 | 字符数 |
+| --- | --- | --- | --- | --- |
+| 40 s | 3/3 PASS | 64 195 / 68 821 / 75 758 ms | 58.2 / 61.1 / 69.8 s | 7 471 / 8 254 / 8 872 |
+| 60 s | 3/3 PASS | 76 642 / 89 537 / 80 111 ms | 70.9 / 81.8 / 69.9 s | 11 254 / 11 242 / 9 811 |
+| 120 s | 3/3 PASS | 148 364 / 172 337 / 145 607 ms | 133.6 / 156.6 / 138.2 s | 20 341 / 20 577 / 19 344 |
+| 300 s | 3/3 PASS | 308 367 / 443 808 / 388 097 ms | 287.2 / 433.2 / 373.2 s | 46 384 / 66 018 / 57 452 |
+| 4500 字任务 | 3/3 PASS | 123 098 / 102 027 / 98 226 ms | 110.4 / 80.1 / 76.3 s | 8 086 / 6 096 / 5 704 |
+
+以上为 `results/native-acceptance-20261207-132313.log`（v0.2.5）。**0.2.6 修复后同脚本重跑 15/15 PASS**（`results/native-acceptance-20261207-1618.log`）：
+
+| 目标 | 结果 | 单连接 attemptMs（3 次） | 字符数 |
+| --- | --- | --- | --- |
+| 40 s | 3/3 PASS | 60 117 / 64 228 / 61 258 ms | 6 890 / 8 299 / 7 057 |
+| 60 s | 3/3 PASS | 87 226 / 87 346 / 111 372 ms | 10 914 / 10 487 / 10 800 |
+| 120 s | 3/3 PASS | 243 759 / 193 312 / 171 417 ms | 27 051 / 22 357 / 23 665 |
+| 300 s | 3/3 PASS | 339 798 / 339 433 / 352 366 ms | 50 827 / 52 644 / 50 033 |
+| 4500 字任务 | 3/3 PASS | 92 236 / 106 666 / 107 920 ms | 5 679 / 6 820 / 6 399 |
+
+两次跑批均为 `pluginAttempts=1`、`continues=0`、`hostAttempts=1`、`endReason='end_frame'`、`partial=False`、`status=200`、`finish='stop'`。
+
+脚本结尾输出 `NATIVE ACCEPTANCE PASS: every target ran on one upstream connection, with no continuation and no host retry.`
+判定口径的两处防作弊设计：
+1. 时间量度用**整个上游尝试的墙钟**（`attemptDetails[0].ms`），不用正文跨度——后者扣掉首包等待后会把刚过目标的连接误判为未达标。
+2. 模型提前自然结束记 `EARLY`（未覆盖目标时长），既不算通过也不算断流失败，因此不能用「等够时间」冒充长流。
+
 ## 五、测试有效性审计
 
 用户要求「不得靠改测试预期掩盖实现缺陷」，也要求区分「只覆盖新增方法」与「真的覆盖缺陷」。本轮记录如下。
@@ -203,8 +236,8 @@ GPT 家族的上游 id 里带换行，对外显示为 `halo_id_<hex>`（N-10 的
 ## 六、未覆盖与限制
 
 - **真实上游的批内断流**：切断时机不可注入，只能由 `tests/forward-wasm.mjs` 覆盖（已在工具调用套件里标 SKIP）。
-- **DSH 桌面客户端任务**：本机没有可脚本化的 `dsh` CLI，桌面端只能人工验收；同一 HTTP 契约由 OpenCode 与四个脚本覆盖。记为 `docs/13` 的 C 类。
+- **DSH 桌面客户端任务**：本机没有可脚本化的 `dsh` CLI，桌面端只能人工验收。0.2.6 用 DSH 子代理在隔离工程 `/private/tmp/dsh-accept2` 跑通「多文件读取 → 代码修改 → 执行测试 → 按失败修复」，并经 `relay/gpt-5.6-sol-1m` 落到 `provider=halo-cursor`（已在宿主 `requests` 表核对 provider 字段）；但同批另一次任务实际落到 workbuddy 渠道，**不算本插件证据**。长上下文、用户取消、多轮会话仍未在桌面端人工验收，记为 `docs/13` 的 C 类。
 - **官方 Cursor 客户端对照**：`cursor-agent` 非交互认证不可用，宿主账号凭据加密存储无法旁路（C-12、C-13）；改用「同版本组内对照 + 跨 provider 宿主记录」代替。
-- **原生 40 秒以上单连接长流**：上游在 30 秒切断，任何插件设置都无法达成，脚本如实报 `SMOKE INCOMPLETE`。
+- **原生 40 秒以上单连接长流**：0.2.5 之前的记录（上游约 30 秒切断、脚本如实报 `SMOKE INCOMPLETE`）采于故障网络，保留为历史；2026-12-07 网络出口修复后 40/60/120/300 s 与 4500 字任务 12/12 单连接 PASS，见 §4.10。
 - **跨平台 wasm 哈希差异**：aarch64-darwin 与 x86_64-linux 生成代码不同，校验以 `.build-info` 的 git_commit 与 `.sha256` 为准。
 - **宿主 RSS**：插件读不到，`docs/16` 只给自身缓冲上限与实测线性内存，不称为内存占用测试。
