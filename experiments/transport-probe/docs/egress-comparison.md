@@ -15,6 +15,78 @@
 原始记录：[results/egress-baseline-20261207.log](../results/egress-baseline-20261207.log)。
 与 2026-12-04 的 11 组矩阵（同目标、同判据）完全一致：**下行流量不重置计时，只有上行应用层字节重置**。
 
+## 已完成：Surge 出口对照（2026-12-07，用户把 Loon 换成 Surge for Mac 后重做）
+
+### 出口确认（先证明真的换了客户端）
+
+| 项 | Loon 基线（2026-12-07 09:17） | Surge 组（2026-12-07 09:47 / 10:53） |
+| --- | --- | --- |
+| 默认路由 | `utun8`（Loon TUN） | `utun8`，`inet 198.18.0.1`（Surge fake-IP 段 198.18.0.0/15） |
+| 代理进程 | Loon 主进程在跑 | **Loon 主进程已退出**，仅剩 `com.loon.Loon.LoonHelper`（pid 528）残留 helper；Surge 6.12.0 pid 73270 + helper 73533 + 系统扩展 78717 |
+| 系统扩展 | LoonTunnelExtension 启用 | Surge NE 5.0/40 `[activated enabled]`；LoonTunnelExtension 仍标 enabled 但无进程 |
+| 系统代理 | 无 HTTP/HTTPS 代理 | `HTTPProxy=127.0.0.1:6152`、`SOCKSPort=6153`（skip-proxy 含 127.0.0.1） |
+| DNS | 198.18.0.2 fake-IP | 同段，全部目标解析为 `198.18.1.x` |
+| 出口 IP | 未单独测 | **<exit-ip>**（DMIT，Los Angeles US，AS906）；直连 / 6152 / 6153 三路径一致 |
+
+**变量不一致（必须记录）**：Loon 基线节点是 `JP_BW`（日本），Surge 实际出口经 ipinfo 判定为洛杉矶 DMIT，对应配置里的 `US_DM`。
+所以 Surge 组相对 Loon 基线是「**代理客户端 + 出口节点**」双变量，不能单独把差异归因给客户端。
+
+### 主矩阵（`run-surge-matrix.sh`，09:47:55–10:17:47，每组 3 次，目标 300 s）
+
+| 组 | 场景 | 结果 |
+| --- | --- | --- |
+| A | HTTP/1.1 SSE 零上行 | **EOF 30.26 / 30.01 / 30.01 s**，下行 1.48 / 1.08 / 1.20 MB，alpn=http/1.1 |
+| E | WebSocket 客户端不发 ping（但会自动回 pong） | RST 93.32 s ×1；SURVIVED 300.02 / 301.00 s ×2 |
+| G1 | `api2.cursor.sh` HTTP/2 acks-only（无 PING） | **EOF 30.22 / 30.22 / 30.22 s**，下行 0 B，alpn=h2 |
+| G2 | `api2.cursor.sh` HTTP/2 客户端 PING 每 10 s | SURVIVED 300.15 / 300.32 / 300.77 s，pings=29 |
+
+### 补充矩阵（`run-surge-supplement.sh`，10:53:13–10:57:52，每组 3 次，目标 300 s）
+
+| 组 | 场景 | 结果 |
+| --- | --- | --- |
+| E′ | WebSocket `WS_NO_PONG=1`（客户端一字节不发） | **EOF 29.60 / 29.62 / 29.65 s**，server_pings=1 |
+| H | HTTP/1.1 SSE 经 Surge HTTP 代理 `127.0.0.1:6152` | **EOF 30.01 / 30.01 / 30.02 s** |
+| I | HTTP/1.1 SSE 经 Surge SOCKS5 `127.0.0.1:6153` | **EOF 30.01 / 30.01 / 30.01 s** |
+
+原始记录：[results/surge-matrix-20261207-094754.log](../results/surge-matrix-20261207-094754.log)、
+[results/surge-supplement-20261207-105311.log](../results/surge-supplement-20261207-105311.log)。
+
+### 与 Loon 的对照结论
+
+| 判据 | Loon | Surge | 是否变化 |
+| --- | --- | --- | --- |
+| h1 SSE 零上行切断点 | 30.01 / 30.01 / 30.02 s | 30.26 / 30.01 / 30.01 s | **无变化** |
+| 同判据经代理端口接入 | 未测 | 30.01 s（http 与 socks5 完全一致） | — |
+| WS 真静默（客户端不发任何字节） | 29.55 s | 29.60 / 29.62 / 29.65 s | **无变化** |
+| h2 acks-only（无 PING） | 30.31 / 30.40 / 30.23 s | 30.22 s ×3 | **无变化** |
+| h2 带 10 s PING | 300.35 s（单次） | 300.15 / 300.32 / 300.77 s | 均存活 |
+
+### 正式插件原生单连接验收（禁用生成级续接）
+
+条件：正式 **v0.2.5**，`maxStreamContinues` 临时置 0，真实网关请求，`scripts/smoke-local.sh` 原生段。
+判定要求（任务书第 9 条）：插件 attempts=1、插件 continues=0、宿主 attempts=1、`endReason=end_frame`、
+`partial=false`、输出完整、上游连接持续达到目标。
+
+| 目标 | 客户端正文跨度 | 插件 attempts | continues | 宿主 attempts | endReason | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40 s | 20.2 s | 1 | 0 | 1 | `transport_cut` | **UNMET** |
+| 60 s | 20.6 s | 1 | 0 | 1 | `transport_cut` | **UNMET** |
+| 120 s | 0.0 s | 1 | 0 | 1 | `transport_cut` | **UNMET** |
+| 300 s | 22.9 s | 1 | 0 | 1 | `transport_cut` | **UNMET** |
+
+四次切断的插件自记连接寿命：29 455 / 29 5xx / （120 s 档首包前即断）/ 29 525 ms，空闲 17–21 ms（切断时数据仍在流动），
+错误链末端恒为 `peer closed connection without sending TLS close_notify`。
+同一轮里续接段（预算 5）以 3 次 attempt、2 次续接跑完 78.2 s、5046 字符、`end_frame`，
+说明**插件本身的读写与续接链路是正常的**，断的是上游单连接。
+
+原始记录：[results/native-acceptance-surge-20261207.log](../results/native-acceptance-surge-20261207.log)。
+
+**判定：换代理客户端不解决 C-11。** 判据依旧是「该 TCP 连接上是否有客户端→服务端的上行应用层字节」，
+与客户端实现、接入模式（TUN / HTTP 代理 / SOCKS5）、协议（h1 / h2 / WS）都无关；
+只有注入上行字节（PING、WS ping、应用层 `\r\n`）才能续命。
+这也再次说明它不是插件缺陷：插件用 HTTP/1.1 + Connect 帧，宿主 reqwest 未启用 h2，
+插件在 SDK 能力内**无法**主动注入 HTTP/2 PING（见 C-15）。
+
 ## 待人工执行：同一 SS 节点的换客户端对照
 
 ### 变量控制（缺一不可）

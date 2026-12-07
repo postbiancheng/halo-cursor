@@ -1,0 +1,28 @@
+== surge egress matrix ==
+started 2026-12-07 09:47:55 CST
+default route iface: utun8
+surge version: 6.12.0
+exit egress: US Los Angeles (DMIT, AS906)
+
+-- A. HTTP/1.1 SSE, no upstream bytes, 300 s --
+stream.wikimedia.org               EOF       since_req= 30.26s down=   1481224B bumps=  0 alpn=http/1.1 tcp=0.007s tls=0.968s
+stream.wikimedia.org               EOF       since_req= 30.01s down=   1076931B bumps=  0 alpn=http/1.1 tcp=0.005s tls=0.908s
+stream.wikimedia.org               EOF       since_req= 30.01s down=   1204270B bumps=  0 alpn=http/1.1 tcp=0.005s tls=0.837s
+
+-- E. WebSocket, fully silent client (no ping), 300 s --
+ws.postman-echo.com            READ_FAIL ConnectionResetError  93.32s down=       8B client_pings=  0 server_pings=  0 pongs=  0 tls=1.027s
+ws.postman-echo.com            SURVIVED    300.02s down=      28B client_pings=  0 server_pings=  0 pongs=  0 tls=1.768s
+ws.postman-echo.com            SURVIVED    301.00s down=      28B client_pings=  0 server_pings=  0 pongs=  0 tls=0.863s
+
+-- G1. api2.cursor.sh HTTP/2, acks-only (no PING), 300 s --
+api2.cursor.sh         /              acks-only    30.22s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only    30.22s down=        0B pings=  0 status=b'200' alpn=h2
+api2.cursor.sh         /              acks-only    30.22s down=        0B pings=  0 status=b'200' alpn=h2
+
+-- G2. api2.cursor.sh HTTP/2, client PING every 10 s, 300 s --
+api2.cursor.sh         /              ping-10s    300.15s down=        0B pings= 29 status=b'200' alpn=h2
+api2.cursor.sh         /              ping-10s    300.32s down=        0B pings= 29 status=b'200' alpn=h2
+api2.cursor.sh         /              ping-10s    300.77s down=        0B pings= 29 status=b'200' alpn=h2
+
+finished 2026-12-07 10:17:47 CST
+log: results/surge-matrix-20261207-094754.log

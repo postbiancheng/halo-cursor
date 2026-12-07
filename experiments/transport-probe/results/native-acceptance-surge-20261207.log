@@ -1,0 +1,55 @@
+PROGRESS: 15.0s, 291 content deltas, 462 chars
+PROGRESS: 30.0s, 1039 content deltas, 1707 chars
+WARN: native 40s target NOT reached: the upstream ended the single connection after 20.2s of output (SSE upstream error after 30.0s and 1041 content deltas: Cursor 流已输出后中断：已续写 0 次（配置上限 0 次）；此前断流诊断：Cursor RunSSE 读取失败（request_id=b8e53352-bbe2-4b8d-a131-21aafefc0be5，总 29455 ms，空闲 17 ms，已收 31221 字节，5 次上行心跳，距上次上行确认 649 ms，未收到回合结束）：error decoding response body → request or response body error → error reading a body from connection → peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unex); one upstream attempt, no continuation and no plugin timeout, so this is the third-party connection lifetime, not a plugin defect
+PROGRESS: 15.0s, 327 content deltas, 508 chars
+WARN: native 60s target NOT reached: the upstream ended the single connection after 20.6s of output (SSE upstream error after 30.0s and 1037 content deltas: Cursor 流已输出后中断：已续写 0 次（配置上限 0 次）；此前断流诊断：Cursor RunSSE 读取失败（request_id=2e9c8ea0-1079-40e5-be1f-b84b30c6aaea，总 28703 ms，空闲 36 ms，已收 30837 字节，4 次上行心跳，距上次上行确认 4827 ms，未收到回合结束）：error decoding response body → request or response body error → error reading a body from connection → peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#une); one upstream attempt, no continuation and no plugin timeout, so this is the third-party connection lifetime, not a plugin defect
+WARN: native 120s target NOT reached: the upstream ended the single connection after 0.0s of output (SSE upstream error after 5.1s and 0 content deltas: Cursor 流已输出后中断：已续写 0 次（配置上限 0 次）；此前断流诊断：Cursor RunSSE 读取失败（request_id=678d3225-9493-4718-a7cb-279c5ff22ea1，总 3815 ms，空闲 1845 ms，已收 381 字节，0 次上行心跳，距上次上行确认 3815 ms，未收到回合结束）：error decoding response body → request or response body error → error reading a body from connection → unexpected EOF during chunk size line；上游每条约 30 秒结束一次连接，长回复需要更多续接，可在插件设置中把 maxStreamContinues 调到上限 5 后重试); one upstream attempt, no continuation and no plugin timeout, so this is the third-party connection lifetime, not a plugin defect
+PROGRESS: 15.0s, 442 content deltas, 691 chars
+PROGRESS: 30.0s, 1199 content deltas, 2053 chars
+WARN: native 300s target NOT reached: the upstream ended the single connection after 22.9s of output (SSE upstream error after 30.0s and 1203 content deltas: Cursor 流已输出后中断：已续写 0 次（配置上限 0 次）；此前断流诊断：Cursor RunSSE 读取失败（request_id=33539746-08af-4808-97a6-40162787ac34，总 29525 ms，空闲 21 ms，已收 35571 字节，5 次上行心跳，距上次上行确认 1771 ms，未收到回合结束）：error decoding response body → request or response body error → error reading a body from connection → peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#une); one upstream attempt, no continuation and no plugin timeout, so this is the third-party connection lifetime, not a plugin defect
+PROGRESS: 15.0s, 365 content deltas, 557 chars
+PROGRESS: 34.5s, 1043 content deltas, 1740 chars
+PROGRESS: 49.6s, 1568 content deltas, 2667 chars
+PROGRESS: 64.7s, 2087 content deltas, 3485 chars
+PROGRESS: 79.7s, 2720 content deltas, 4468 chars
+
+SMOKE INCOMPLETE: native single-connection long stream is NOT verified for 40s (endReason='transport_cut', span 20.2s), 60s (endReason='transport_cut', span 20.6s), 120s (endReason='transport_cut', span 0.0s), 300s (endReason='transport_cut', span 22.9s). The upstream closed each connection first; the plugin itself opened one attempt with no continuation and no plugin-side timeout.
+Every other section passed.
+OK: plugin 0.2.5 ready
+OK: /v1/models has 52 halo-cursor models; auto present
+OK: models.refresh completed
+OK: enabled halo-cursor account found
+OK: usage available=23.740833333333327 windows=2 credits=True
+OK: short cursor/auto chat, TTFT=3.22s, 1 content deltas
+OK: short request had no host-side retry
+OK: wire diagnostics: attempts=1 continues=0 endReason='end_frame' headMs=2655
+
+=== native long stream (continuation disabled) ===
+OK: maxStreamContinues=0 for the native section
+
+-- native target 40s --
+   client span 20.2s, 1041 deltas, 1710 chars, healthy=False; plugin attempts=1 continues=0 endReason='transport_cut'; host attempts=1
+
+-- native target 60s --
+   client span 20.6s, 1037 deltas, 1619 chars, healthy=False; plugin attempts=1 continues=0 endReason='transport_cut'; host attempts=1
+
+-- native target 120s --
+   client span 0.0s, 0 deltas, 0 chars, healthy=False; plugin attempts=1 continues=0 endReason='transport_cut'; host attempts=1
+
+-- native target 300s --
+   client span 22.9s, 1203 deltas, 2059 chars, healthy=False; plugin attempts=1 continues=0 endReason='transport_cut'; host attempts=1
+OK: native long stream: every target used one upstream attempt and no continuation
+
+=== generation-level continuation (enabled) ===
+OK: maxStreamContinues=5 for the continuation section
+   client span 78.2s, 3096 deltas, 5046 chars, healthy=True; plugin attempts=3 continues=2 partial=False endReason='end_frame'
+OK: maxStreamContinues restored to 2 after the continuation section
+OK: a real cut was repaired by 2 generation-level continuation(s); attempts=3 endReason='end_frame'
+
+=== summary ===
+native        40s      CUT 20.2s      plugin attempts=1 continues=0 heartbeats=5 endReason='transport_cut' host attempts=1
+native        60s      CUT 20.6s      plugin attempts=1 continues=0 heartbeats=4 endReason='transport_cut' host attempts=1
+native        120s     CUT 0.0s       plugin attempts=1 continues=0 heartbeats=0 endReason='transport_cut' host attempts=1
+native        300s     CUT 22.9s      plugin attempts=1 continues=0 heartbeats=5 endReason='transport_cut' host attempts=1
+continuation  enabled  repaired x2    plugin attempts=3 continues=2 heartbeats=15 endReason='end_frame' host attempts=1
+exit=3
