@@ -10,7 +10,8 @@
 2. **不是宿主的超时**：宿主 4 个超时（connect/headers/streamIdle/body）实测都是 300 s；宿主二进制里唯一的 30 s 常量是代理分支的 socket timeout。
 3. **HTTP/2 传输层可以活到 300 s**：只要上行持续有字节（h2 的 `WINDOW_UPDATE` 或 `PING`），h2 连接在 `api2.cursor.sh` 上实测 300.35 s / 200 OK。
 4. **但当前宿主没有 HTTP/2**：reqwest 未编译 `http2` feature，插件也没有任何 ABI 能要求 h2 或发 PING。所以要治本，需要宿主侧改动（见 §h2 文档的最小需求）。
-5. **RunPoll 实机验证后判定不可用**：它是**控制/保活通道，不是数据通道**——只返回心跳与 KV，正文恒 0 字节；用同一 `request_id` 调用还会**夺走 RunSSE 的正文**（6/6）。路线已终止，详见 [docs/runpoll-poc.md](docs/runpoll-poc.md)。
+5. **WebSocket Bridge 技术可行但不值得做**：WS 文本+二进制全双工实测通过、每 15 s 发一帧可保持 306.43 s；但 `origins` 是安装期静态声明（用户自建域名无法运行时加入）、宿主只信任公网 CA（回环需真域名证书）、且令牌必须交给 bridge。详见 [docs/ws-bridge-feasibility.md](docs/ws-bridge-feasibility.md)。
+6. **RunPoll 实机验证后判定不可用**：它是**控制/保活通道，不是数据通道**——只返回心跳与 KV，正文恒 0 字节；用同一 `request_id` 调用还会**夺走 RunSSE 的正文**（6/6）。路线已终止，详见 [docs/runpoll-poc.md](docs/runpoll-poc.md)。
 
 详见：[transport-architecture.md](docs/transport-architecture.md)（根因与对照矩阵）。
 
@@ -23,12 +24,16 @@
 | [docs/h2-keepalive-feasibility.md](docs/h2-keepalive-feasibility.md) | 「RunSSE + HTTP/2 PING」可行性：宿主是否走 h2、有无 keepalive 开关、最小宿主功能需求 |
 | [docs/runpoll-poc.md](docs/runpoll-poc.md) | RunPoll 替代路径：协议事实 + **实机验证结论（控制通道，不可替代 RunSSE）** |
 | [docs/loon-egress.md](docs/loon-egress.md) | Loon 隧道扩展的静态反汇编 + 运行期取样：30 s 常量归属、谁在关连接、能否配置 |
+| [docs/ws-bridge-feasibility.md](docs/ws-bridge-feasibility.md) | WebSocket Bridge 可行性：origin 白名单、回环证书、二进制帧、心跳/取消/背压、凭据面、部署成本（结论：**技术可行、架构不值得**） |
+| [docs/egress-comparison.md](docs/egress-comparison.md) | 网络出口对照：Loon 基线 + Clash/Mihomo/sing-box 换客户端的人工步骤与判据 |
 | [probes/probe_h1_silent.py](probes/probe_h1_silent.py) | HTTP/1.1 静默探针（记录被切时间、下行字节、EOF/RST） |
 | [probes/probe_h2_silent.py](probes/probe_h2_silent.py) | HTTP/2 静默探针（可开关 PING，记录 `since_req`/conn_age/窗口更新） |
 | [probes/probe_ws_silent.py](probes/probe_ws_silent.py) | WebSocket 静默探针（可关掉自动 pong，验证服务端 ping 与回收的关系） |
 | [probes/runpoll_codec.py](probes/runpoll_codec.py) | RunPoll 离线编解码（Connect 帧 + `BidiPollRequest/Response`），带自检，**不联网** |
 | [probes/runpoll_scan.py](probes/runpoll_scan.py) | 官方 CLI bundle 只读扫描：`AgentService`/`BidiService` 方法表与 Bidi 消息描述符 |
 | [results/transport-matrix-20261204-115935.log](results/transport-matrix-20261204-115935.log) | 11 组 × 3 次的原始对照记录 |
+| [results/ws-bridge-20261207.log](results/ws-bridge-20261207.log) | WebSocket Bridge 六组探针原始输出（含安装期 origin 校验、回环证书、300 s 保持） |
+| [results/egress-baseline-20261207.log](results/egress-baseline-20261207.log) | Loon 出口基线 3 次（30.01 s 复现） |
 | [run-matrix.sh](run-matrix.sh) | 重跑对照矩阵的驱动脚本 |
 
 ## 复现

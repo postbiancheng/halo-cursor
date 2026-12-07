@@ -1,0 +1,70 @@
+== halo-cursor WASM WebSocket bridge feasibility — raw probe output ==
+date: 2026-12-07 09:19:11 CST
+host: Agent2API.app "3.6.1"
+plugin under test: experimental builds 0.2.7 / 0.2.8 / 0.2.9 / 0.3.0 / 0.3.1 (never shipped)
+worktree: /private/tmp/halo-runpoll (branch experiment/runpoll)
+echo server: /private/tmp/wsprobe/server.py (python websockets 15.0.1), ws://127.0.0.1:9444 + wss://127.0.0.1:9443
+
+-- 0. 宿主安装期校验 --
+0.2.8 origins 含 http://127.0.0.1:9444  -> POST /api/plugins/install
+   {"error":"Wasm 网络权限必须是明确的 HTTPS 来源，不允许通配符或路径","success":false}
+0.2.9 origins 含 https://127.0.0.1:9443   -> install 200, version 0.2.9 ready True
+
+-- 1. 0.2.7（origins 只有 api2.cursor.sh / cursor.com，声明 websocket.v1） --
+data: {"budgetMs":8000,"probe":"ws-setup","protocols":[],"targets":["ws://127.0.0.1:9444","wss://127.0.0.1:9443","wss://api2.cursor.sh/","wss://echo.websocket.events/"]}
+data: {"errorCode":"forbidden","errorStatus":null,"ok":false,"openError":"插件请求地址未获网络授权","openMs":0,"probe":"ws","target":"ws://127.0.0.1:9444","totalMs":0}
+data: {"errorCode":"forbidden","errorStatus":null,"ok":false,"openError":"插件请求地址未获网络授权","openMs":0,"probe":"ws","target":"wss://127.0.0.1:9443","totalMs":0}
+data: {"errorCode":"internal","errorStatus":null,"ok":false,"openError":"WebSocket 握手失败：HTTP 200","openMs":1007,"probe":"ws","target":"wss://api2.cursor.sh/","totalMs":1007}
+data: {"errorCode":"forbidden","errorStatus":null,"ok":false,"openError":"插件请求地址未获网络授权","openMs":0,"probe":"ws","target":"wss://echo.websocket.events/","totalMs":0}
+
+-- 2. 0.2.9（origins 加 https://127.0.0.1:9443，自签 CA 证书当叶子证书） --
+data: {"budgetMs":6000,"probe":"ws-setup","protocols":[],"targets":["wss://127.0.0.1:9443"]}
+data: {"errorCode":"internal","errorStatus":null,"ok":false,"openError":"error sending request for url (https://127.0.0.1:9443/) → client error (Connect) → invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))","openMs":11,"probe":"ws","target":"wss://127.0.0.1:9443","totalMs":11}
+
+-- 3. 0.3.0（叶子证书由自建 CA 签发；origins 加 echo.websocket.org / ws.ifelse.io） --
+data: {"budgetMs":5000,"probe":"ws-setup","protocols":[],"targets":["wss://127.0.0.1:9443","wss://echo.websocket.org/","wss://ws.ifelse.io/"]}
+data: {"errorCode":"internal","errorStatus":null,"ok":false,"openError":"error sending request for url (https://127.0.0.1:9443/) → client error (Connect) → invalid peer certificate: UnknownIssuer","openMs":3,"probe":"ws","target":"wss://127.0.0.1:9443","totalMs":3}
+data: {"binaryEcho":true,"binarySent":true,"close":null,"events":["text[32]Request served by 4d896d95b55478","text[15]hello-from-wasm","binary[b64_len=8]"],"firstEventMs":0,"ok":true,"openMs":1166,"pendings":0,"probe":"ws","reads":3,"target":"wss://echo.websocket.org/","textEcho":true,"textSent":true,"totalMs":1483}
+data: {"binaryEcho":true,"binarySent":true,"close":null,"events":["text[32]Request served by 6e82931b755587","text[15]hello-from-wasm","binary[b64_len=8]"],"firstEventMs":1,"ok":true,"openMs":920,"pendings":0,"probe":"ws","reads":3,"target":"wss://ws.ifelse.io/","textEcho":true,"textSent":true,"totalMs":1096}
+
+-- 4. 0.3.1 静默保持 300 s（holdSendMs=0） --
+data: {"budgetMs":6000,"holdMs":300000,"holdSendMs":0,"probe":"ws-setup","protocols":[],"targets":["wss://echo.websocket.org/"]}
+data: {"aliveMs":20024,"frames":0,"pendings":1,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"binaryEcho":true,"binarySent":true,"close":null,"events":["text[32]Request served by 4d896d95b55478","text[15]hello-from-wasm","binary[b64_len=8]"],"firstEventMs":0,"holdAliveMs":29698,"holdClose":null,"holdEndedEarly":true,"holdError":"29698ms {\"type\":\"error\"}","holdFrames":0,"holdLastEventMs":0,"holdMarks":["alive@10000ms"],"holdPendings":1,"holdSent":0,"ok":true,"openMs":1140,"pendings":0,"probe":"ws","reads":3,"target":"wss://echo.websocket.org/","textEcho":true,"textSent":true,"totalMs":31166}
+
+-- 5. 0.3.1 每 15 s 发一帧、保持 300 s --
+data: {"budgetMs":6000,"holdMs":300000,"holdSendMs":15000,"probe":"ws-setup","protocols":[],"targets":["wss://echo.websocket.org/"]}
+data: {"aliveMs":20367,"frames":1,"pendings":1,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":20664,"frames":2,"pendings":1,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":40688,"frames":2,"pendings":2,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":40990,"frames":3,"pendings":2,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":61015,"frames":3,"pendings":3,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":61321,"frames":4,"pendings":3,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":81644,"frames":5,"pendings":4,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":81942,"frames":6,"pendings":4,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":101966,"frames":6,"pendings":5,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":102268,"frames":7,"pendings":5,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":122300,"frames":7,"pendings":6,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":122597,"frames":8,"pendings":6,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":142919,"frames":9,"pendings":7,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":143217,"frames":10,"pendings":7,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":163242,"frames":10,"pendings":8,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":163561,"frames":11,"pendings":8,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":183586,"frames":11,"pendings":9,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":183887,"frames":12,"pendings":9,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":204211,"frames":13,"pendings":10,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":204519,"frames":14,"pendings":10,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":224543,"frames":14,"pendings":11,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":224843,"frames":15,"pendings":11,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":244868,"frames":15,"pendings":12,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":245165,"frames":16,"pendings":12,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":265488,"frames":17,"pendings":13,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":265788,"frames":18,"pendings":13,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":285813,"frames":18,"pendings":14,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"aliveMs":286109,"frames":19,"pendings":14,"probe":"ws-hold","target":"wss://echo.websocket.org/"}
+data: {"binaryEcho":true,"binarySent":true,"close":null,"events":["text[32]Request served by 4d896d95b55478","text[15]hello-from-wasm","binary[b64_len=8]"],"firstEventMs":0,"holdAliveMs":306431,"holdClose":null,"holdEndedEarly":false,"holdError":null,"holdFrames":20,"holdLastEventMs":286406,"holdMarks":["alive@10000ms","alive@20000ms","alive@30000ms","alive@40000ms","alive@50000ms","alive@60000ms","alive@70000ms","alive@80000ms","alive@90000ms","alive@100000ms","alive@110000ms","alive@120000ms","alive@130000ms","alive@140000ms","alive@150000ms","alive@160000ms","alive@170000ms","alive@180000ms","alive@190000ms","alive@200000ms","alive@210000ms","alive@220000ms","alive@230000ms","alive@240000ms","alive@250000ms","alive@260000ms","alive@270000ms","alive@280000ms"],"holdPendings":15,"holdSent":20,"ok":true,"openMs":1125,"pendings":0,"probe":"ws","reads":3,"target":"wss://echo.websocket.org/","textEcho":true,"textSent":true,"totalMs":307867}
+
+-- 6. 明文降级尝试 ws:// 到已声明 https origin --
+data: {"budgetMs":4000,"holdMs":0,"holdSendMs":0,"probe":"ws-setup","protocols":[],"targets":["ws://echo.websocket.org/","ws://api2.cursor.sh/"]}
+data: {"errorCode":"forbidden","errorStatus":null,"ok":false,"openError":"插件请求地址未获网络授权","openMs":0,"probe":"ws","target":"ws://echo.websocket.org/","totalMs":0}
+data: {"errorCode":"forbidden","errorStatus":null,"ok":false,"openError":"插件请求地址未获网络授权","openMs":1,"probe":"ws","target":"ws://api2.cursor.sh/","totalMs":1}

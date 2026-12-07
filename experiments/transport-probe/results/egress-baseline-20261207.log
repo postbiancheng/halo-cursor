@@ -1,0 +1,17 @@
+== 网络出口对照：Loon 基线（2026-12-07）==
+date: 2026-12-07 09:17–09:18 (+08:00)
+default route: utun8 (Loon TUN, 198.19.0.1)
+Loon 配置节点名（不含任何密钥）: JP_BW / US_RN / CN_SS_01 / CN_SS_02，均为 Shadowsocks aes-256-gcm
+Loon 规则: GEOIP,CN -> DIRECT；FINAL -> 🚀 Proxy(select, JP_BW, US_RN)；跳过 127.0.0.1/内网
+目标: https://stream.wikimedia.org/v2/stream/recentchange（与历史矩阵同一目标，便于纵向比较）
+探针: probes/probe_h1_silent.py --budget 45（完全不上行，只统计下行与切断时刻）
+
+--- run 1 09:17:14
+stream.wikimedia.org  EOF  since_req=30.01s  down=1196320B  bumps=0  alpn=http/1.1  tcp=0.010s  tls=0.939s
+--- run 2 09:17:45
+stream.wikimedia.org  EOF  since_req=30.01s  down=1499726B  bumps=0  alpn=http/1.1  tcp=0.008s  tls=0.911s
+--- run 3 09:18:16
+stream.wikimedia.org  EOF  since_req=30.02s  down=1283508B  bumps=0  alpn=http/1.1  tcp=0.005s  tls=0.850s
+
+结论: 3/3 在 30.01–30.02 s 被 EOF 切断，下行 1.2–1.5 MB 不影响计时，与 2026-12-04 的 11 组矩阵一致（C-11 复现）。
+其余出口（Clash/Mihomo、sing-box）本机未安装，按 docs/egress-comparison.md 的人工步骤执行后再补记。
