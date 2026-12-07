@@ -517,3 +517,23 @@ SMOKE PASS
 `bash scripts/pack.sh` → `dist/agent2api-wasm-halo-cursor-0.2.6.zip`（233K，内含 `halo-cursor.wasm` 586 641 B、`pack.json`、`wasm.json`、`assets/`）。
 `POST /api/plugins/install`（`packB64` + `fileName`）装入宿主后 `/api/plugins` 显示 `version=0.2.6`、`enabled=true`、`host.ready=true`。
 本地打包不含 `.build-info`（由 CI 生成），跨平台 wasm 哈希差异见 0.2.5 一节的说明。
+
+## 0.2.6 发布记录（2026-12-07 17:17–17:22）
+
+| 项 | 值 |
+| --- | --- |
+| tag | `v0.2.6`（annotated，指向 `d5354af9295b2e13c514273624a3938f62696362`） |
+| 发布方式 | 推送 tag 后由 GitHub Actions `release` 工作流自动发布（run 47788375385，check 与 release 两段均 success） |
+| Release | https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.6 |
+| 资产 | `agent2api-wasm-halo-cursor-0.2.6.zip` 239 440 B、`.zip.sha256` 103 B、`.zip.build-info` 144 B |
+| ZIP SHA256 | `70fa44ca4546b0e9cc17f6920868d1d2dcee4ae64f16bcd276f8ad3febd44259`（`shasum -a 256 -c` 通过） |
+| build-info | `git_commit=d5354af9…`、`worktree=clean`、`wasm_sha256=10c541fdfe088a9570440bbfab32a133f517126bfeba954714f02c570983369c` |
+| 包内条目 | 6 项：`assets/`、`assets/halo-cursor.svg`、`assets/logo.svg`、`halo-cursor.wasm` 588 056 B、`pack.json` 482 B、`wasm.json` 433 B |
+
+**本地与 CI 产物的 wasm 哈希不同属预期**：本地为 aarch64-apple-darwin 构建（586 641 B、wasm `d9de0767…`），CI 为 x86_64-linux 构建（588 056 B、wasm `10c541fd…`）。
+两者 `git_commit` 一致，发布以 CI 产物为准；`scripts/pack.sh:35-38` 的注释已写明跨平台哈希必然不同。
+
+已验证：把 CI 产物下载回来重新装入宿主（`POST /api/plugins/install`，先删掉本地构建的 0.2.6 目录以免版本号相同）后，
+`/api/plugins` 显示 `version=0.2.6`、`enabled=true`、`host.ready=true`、`running=true`、`crashes=0`，
+`bash scripts/smoke-local.sh` 为 `SMOKE PASS`。
+
