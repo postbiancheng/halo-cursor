@@ -1163,7 +1163,10 @@ fn run_attempt(out: &mut StreamOut<'_>, request: AttemptRequest<'_>) -> Result<A
         // batch; an undeclared batch keeps waiting for the end frame, and a
         // stream that goes quiet is reported as an error rather than finished
         // early with half a reply missing.
-        let batch_ready = !decoder.has_partial_frame() && batch.settled();
+        // A batch settled purely by upstream-completed calls (field 3 with no
+        // exec) hands the caller no tool call, so it must not end the turn: the
+        // model is still writing an ordinary reply and its end frame decides.
+        let batch_ready = !decoder.has_partial_frame() && batch.closes_turn();
         if batch_ready {
             let decision = decide_tracked(
                 diag,

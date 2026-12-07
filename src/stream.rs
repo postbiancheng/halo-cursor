@@ -286,7 +286,16 @@ pub struct ToolCallState {
 
 impl ToolCallState {
     /// Records one tool lifecycle event. Field 2 = started, 7 = writing,
-    /// 3 = completed (only when it was neither started nor emitted).
+    /// 3 = completed.
+    ///
+    /// Field 3 is the upstream's own statement that this call is over, so it
+    /// must be recorded even when the call had already been started. Measured
+    /// 2026-12-07 on a live account: a call the model abandons after beginning
+    /// it arrives as 7 (writing) -> 2 (started) -> 3 (completed) and is never
+    /// followed by an exec, while a call that really runs goes 7 -> 2 -> exec
+    /// and never sends 3 at all. Requiring that a completed id had not been
+    /// started therefore discarded the only explicit "this call is closed"
+    /// signal and left the declared batch permanently short of its count.
     pub fn update(&mut self, kind: u32, id: String) {
         if id.is_empty() {
             return;
@@ -295,8 +304,7 @@ impl ToolCallState {
             2 => {
                 self.started.insert(id);
             }
-            3 if self.writing.contains(&id)
-                && !self.started.contains(&id)
+            3 if (self.writing.contains(&id) || self.started.contains(&id))
                 && !self.emitted.contains(&id) =>
             {
                 self.completed.insert(id);
@@ -317,8 +325,24 @@ impl ToolCallState {
         self.observed || !self.emitted.is_empty()
     }
 
+    /// Declared calls this plugin can account for. A call that was both
+    /// completed by the upstream and handed to the caller counts once, so an
+    /// out-of-order pair can never inflate the count past the declared total.
     fn satisfied(&self) -> u64 {
-        self.emitted.len() as u64 + self.answered + self.completed.len() as u64
+        let completed = self
+            .completed
+            .iter()
+            .filter(|id| !self.emitted.contains(*id))
+            .count();
+        self.emitted.len() as u64 + self.answered + completed as u64
+    }
+
+    /// True when the batch is complete *and* the caller is waiting on calls this
+    /// turn produced. A batch whose every declared call was abandoned by the
+    /// model (field 3 without an exec) hands the caller nothing, so the turn is
+    /// an ordinary text reply that must keep reading to its end frame.
+    pub fn closes_turn(&self) -> bool {
+        self.settled() && (self.has_tools() || self.answered > 0)
     }
 
     /// The declared count was met, whether by emitted calls, refused calls or
@@ -1478,6 +1502,112 @@ mod tests {
         );
         assert_ne!(decision, EndDecision::FinishTools);
         assert_eq!(decision, EndDecision::Fail(codes::TOOL_CALLS_UNAVAILABLE));
+    }
+
+    #[test]
+    fn an_abandoned_call_completes_the_declared_batch() {
+        // Measured 2026-12-07: when the model begins a call and then abandons it
+        // (it wanted a tool this plugin never declared), the upstream sends
+        // 7 (writing) -> 2 (started) -> 3 (completed) and no exec ever follows.
+        // Field 3 is the upstream's explicit "this call is over", so the batch
+        // must settle instead of being reported as missing frames.
+        let mut batch = ToolCallState {
+            expected: 1,
+            ..Default::default()
+        };
+        batch.update(7, "toolu_bdrk_abandoned".into());
+        batch.update(2, "toolu_bdrk_abandoned".into());
+        batch.update(3, "toolu_bdrk_abandoned".into());
+        assert!(batch.settled());
+        assert!(!batch.incomplete());
+        assert!(!batch.has_tools());
+        // Nothing reached the caller, so the turn is an ordinary text reply.
+        assert!(!batch.closes_turn());
+    }
+
+    #[test]
+    fn an_abandoned_call_finishes_as_a_normal_reply() {
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let mut batch = ToolCallState {
+            expected: 1,
+            ..Default::default()
+        };
+        batch.update(7, "toolu_bdrk_abandoned".into());
+        batch.update(2, "toolu_bdrk_abandoned".into());
+        batch.update(3, "toolu_bdrk_abandoned".into());
+        assert_eq!(
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &RecoveryState::new(1024),
+                &timeouts()
+            ),
+            EndDecision::Finish
+        );
+    }
+
+    #[test]
+    fn a_completion_for_an_unknown_call_does_not_pad_the_batch() {
+        // Only a call this attempt saw begin can be closed by field 3; a stray
+        // completion for an unknown id must never stand in for a missing call.
+        let mut batch = ToolCallState {
+            expected: 2,
+            ..Default::default()
+        };
+        batch.emitted.insert("call_1".into());
+        batch.update(3, "call_9".into());
+        assert_eq!(batch.satisfied(), 1);
+        assert!(batch.incomplete());
+    }
+
+    #[test]
+    fn a_call_that_is_completed_and_emitted_counts_once() {
+        // An out-of-order pair must not inflate the count past the declared
+        // total, or a genuinely missing call would be hidden.
+        let mut batch = ToolCallState {
+            expected: 2,
+            ..Default::default()
+        };
+        batch.emitted.insert("call_1".into());
+        batch.update(7, "call_1".into());
+        batch.update(2, "call_1".into());
+        batch.update(3, "call_1".into());
+        assert_eq!(batch.satisfied(), 1);
+        assert!(batch.incomplete());
+        batch.emitted.insert("call_2".into());
+        assert!(batch.settled());
+    }
+
+    #[test]
+    fn a_truly_missing_call_still_fails_the_batch() {
+        // The abandoned-call fix must not weaken the real check: a declared
+        // batch with one call emitted and one neither emitted nor completed is
+        // still a failure.
+        let conv = ConversationState::default();
+        let mut attempt = AttemptState::new(0);
+        attempt.wrote = true;
+        let mut batch = ToolCallState {
+            expected: 2,
+            ..Default::default()
+        };
+        batch.update(7, "call_1".into());
+        batch.update(2, "call_1".into());
+        batch.emitted.insert("call_1".into());
+        assert_eq!(
+            decide_end(
+                StreamEnd::EndFrame,
+                &conv,
+                &attempt,
+                &batch,
+                &RecoveryState::new(1024),
+                &timeouts()
+            ),
+            EndDecision::Fail(codes::TOOL_BATCH_INCOMPLETE)
+        );
     }
 
     #[test]
