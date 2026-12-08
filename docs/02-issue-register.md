@@ -1,6 +1,8 @@
 # 问题清单（Issue Register）
 
 > 基线：`0.1.13` / `04e8fbb`。严重度：P0 必须修（丢数据或错报成功），P1 应当修（行为不一致或可能出错），P2 建议改（可读性 / 防御性）。
+>
+> **历史口径说明（2026-12-08）**：本清单中凡出现「上游约 30 秒断流／每连接寿命约 30 s」的记载，其真实原因是**当时本机网络出口的故障**（C-11），已于 2026-12-07 随出口修复消失，**不是 Cursor 上游的固有行为**。原始测量数据与判断保留原样作为历史记录，不改写当时的观察；结论以 `docs/13` 的 C-11 为准。
 > 状态：`OPEN` 待修 / `FIXED` 已修 / `WONTFIX` 不改（附理由）。
 
 ## 一、流式状态与超时（需求 3.1–3.5）
@@ -228,7 +230,7 @@ Err(error) if !max_mode && !out.started
 ### N-04 零产出的传输切断被当成终态（P0）
 **状态**：`FIXED`。新增 `EndDecision::Restart` 与 `silent_restart()`：调用方什么都没收到时重放同一请求（不拼接续写提示、不折叠上下文、`continues` 保持 0），受 attempt 预算约束。测试：`stream::tests::a_cut_before_any_output_restarts_within_the_attempt_budget` 等 5 项 + 集成 2 项。
 - **证据**：真实单工具回合在 30 s 被上游切断（`peer closed connection without sending TLS close_notify`），`chars=0 calls=0`，客户端收到 502。
-- **问题**：上游每连接寿命约 30 s（`docs/10`），慢首 token 的请求必然失败，而调用方其实什么都没收到。
+- **问题**：当时本机网络出口对上行静默约 30 s 即回收连接（C-11，**已于 2026-12-07 随网络出口修复消失；不是 Cursor 上游的固有寿命**），慢首 token 的请求必然失败，而调用方其实什么都没收到。
 
 ### N-05 `max_attempts` 是死配置（P1）
 **状态**：`FIXED`。`max_attempts = min(max_continues + 1, MAX_ATTEMPTS_CEILING = 8)`。测试：`stream::tests::the_attempt_budget_follows_the_continuation_cap` + 集成 `a configured continuation budget above three is actually granted`。
@@ -265,7 +267,7 @@ Err(error) if !max_mode && !out.started
 **状态**：`FIXED`。`silent_restart` 增加「未发过推理」条件，`can_recover` 从「没写过正文就不续接」改为「完全没产出才不续接」，于是只推理过的回合走续接：`pending_reasoning()` 把已产生的思考折回上下文，下一轮接着想而不是从头想。测试：改写 `a_reasoning_only_cut_is_continued_and_stops_at_the_continuation_cap`、`a_thought_is_resumed_rather_than_replayed`，新增 `a_tool_turn_that_only_thought_is_still_never_continued`、`an_exhausted_budget_never_opens_another_request`，集成 `a cut during reasoning is resumed as thought instead of replayed cold`、`an exhausted continuation budget stops a thinking turn instead of looping`。
 
 - **证据**：1200 字自计数任务连跑 3 次全部失败且完全一致——`content=0`、`reasoning≈7000`、`attempts=3`、`replays=2`、`upstreamCuts=3`、`endReason=transport_cut`；同一 prompt 降到 300 字（思考 <30 s）即成功。真实接口抓到的推理片段前后不重复，证明冷重放后确实从头再想，而不是接着上次。
-- **问题**：0.2.2 把「没写过正文」等同于「什么都没发出去」。只推理过的回合被判定为零产出，走 `Restart` 冷重放：已发给调用方、已经计费的思考被丢弃，30 秒后再断，预算耗尽后必然 0 正文。慢推理模型 + 长任务因此结构性不可完成。
+- **问题**：0.2.2 把「没写过正文」等同于「什么都没发出去」。只推理过的回合被判定为零产出，走 `Restart` 冷重放：已发给调用方、已经计费的思考被丢弃，连接被本机出口回收（C-11，当时约 30 s）后再断，预算耗尽后必然 0 正文。慢推理模型 + 长任务因此结构性不可完成。该缺陷的修复与 C-11 无关：即使网络正常，冷重放丢弃已计费思考仍是错的。
 - **代价**：只推理后不再直接失败，而是多花一次上游请求；额外消耗逐 attempt 记在 `attemptDetails` 并汇总进 `extraInputTokens`/`extraOutputTokens`。续接仍受 `maxStreamContinues`（默认 2）与 600 秒恢复预算约束。
 
 其它 0.2.3 改动（详细数据见 docs/15 与 CHANGELOG）：

@@ -2,6 +2,8 @@
 
 本报告记录整改后插件在**本机真实 Agent2API 宿主 + 真实 Cursor 账号**上的运行结果，不是模拟或桩数据。
 
+> **历史口径说明（2026-12-08）**：0.2.5 及更早章节中出现的「上游 30 秒断流 / 每连接约 30 秒寿命」，其真实原因是**当时本机网络出口的故障**（C-11），已于 2026-12-07 随出口修复消失，**不是 Cursor 上游的固有行为**。这些章节保留原始测量与当时的判断作为历史记录；当前结论见本文「0.2.6 实测记录」与 `docs/13` 的 C-11。
+
 ## 环境
 
 | 项 | 值 |
@@ -279,7 +281,7 @@ SMOKE PASS
 | --- | --- | --- |
 | `scripts/output-integrity.mjs` | 6 个结构校验用例 | **6/6**，其中 Markdown 用例用了 2 次续接仍通过 |
 | `scripts/recovery-matrix.mjs` 短任务 | 5 档 × 4 任务 × 3 次 = 60 次 | cap 0：11/12（article 3 次里 1 次不可恢复）；cap 1/2/3/5：12/12 |
-| `scripts/recovery-matrix.mjs` 长文（4 500 字） | 5 档 × 2 次 | 0/2 全档失败：上游 30 秒寿命内无法产出该长度 |
+| `scripts/recovery-matrix.mjs` 长文（4 500 字） | 5 档 × 2 次 | 0/2 全档失败：当时本机出口 30 秒回收连接（C-11），无法产出该长度；网络恢复后 3/3 一次生成内完成 |
 | `scripts/recovery-matrix.mjs` 中长文（2 600 字） | 4 档 × 3 次 = 12 次 | cap 0/1 各 0/3；**cap 2 3/3**；cap 3 3/3 但多消耗 |
 | `scripts/model-matrix.mjs` | 7 批、17 个模型/配置 | 74/74 通过（含 GPT 家族、Claude、Gemini、Grok、GLM、Kimi、推理强度、Max Mode） |
 | `scripts/tool-call-test.mjs` | 12 用例 | 11 通过 / 0 失败 / 1 跳过 |

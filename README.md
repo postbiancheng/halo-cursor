@@ -142,6 +142,19 @@ git push origin v0.2.3
 - **0.1.1**：用量补齐 On-demand、活动赠金 grants、Grok Bot（`get-sand-usage-status`，aside）。
 - **0.1.0**：首版——Deep Control / API Key 登录、模型目录、用量、RunSSE 对话转发与错误分类。
 
+## 维护模式
+
+2026-12-08 起，七阶段稳定性整改专项与 C-11 网络断流专项**正式关闭**，v0.2.6 为稳定基线，进入**实际使用与缺陷驱动的维护模式**：
+
+| 项 | 约定 |
+| --- | --- |
+| 何时开发 | 只在发现**明确、可复现**的缺陷或真实功能需求时。不再做大规模重构，不重复已完成的调查（RunPoll、WebSocket Bridge、出口对照等路线均已终止并归档在 [experiments/transport-probe/](experiments/transport-probe/README.md)） |
+| 保留的能力 | 生成级续接、纯推理续接、ResumeFilter、StopFilter、无进展保护、工具调用状态机全部保留；`maxStreamContinues` 默认仍为 2 |
+| 首字延迟（TTFT） | **性能观察指标**，不是缺陷指标也不是门禁。只有在控制住模型、推理强度、账号、网络四项变量、并能证明插件自身引入排队时才按缺陷处理 |
+| 官方 Cursor 客户端对照 | **可选事项**，不作为发布门禁（`cursor-agent` 非交互认证不可用，见 docs/13 C-13） |
+| HTTP/2 宿主支持 | **长期优化**（docs/13 C-15），不是当前稳定版本的必要条件 |
+| DSH 桌面端人工验收 | 长上下文、多轮任务、用户取消三项仍需人工点击，清单见 [docs/13](docs/13-open-issues.md) J.4 |
+
 ## 许可
 
 本项目以 **AGPL-3.0-only** 发布，完整文本见 [LICENSE](LICENSE)，与 `Cargo.toml` 的 `license = "AGPL-3.0-only"` 一致（此前仓库只声明了 SPDX 标识而没有许可正文，0.2.2 补齐）。
