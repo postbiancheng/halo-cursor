@@ -539,3 +539,30 @@ SMOKE PASS
 `/api/plugins` 显示 `version=0.2.6`、`enabled=true`、`host.ready=true`、`running=true`、`crashes=0`，
 `bash scripts/smoke-local.sh` 为 `SMOKE PASS`。
 
+
+## 0.2.7 发布记录（2026-12-08 09:25–09:28）
+
+措辞修正版：**无代码行为变化**，只改一处用户可见的错误提示文案与 7 处源码注释，并在文档中固化维护模式约定。
+
+| 项 | 值 |
+| --- | --- |
+| tag | `v0.2.7`（annotated，指向 `c303c6fdbe799650a9a801a741ec86d3e6d506a8`） |
+| 发布方式 | 推送 tag 后由 GitHub Actions `release` 工作流自动发布（Check run 47962430754 与 release run 47962436425 均 success） |
+| Release | https://github.com/postbiancheng/halo-cursor/releases/tag/v0.2.7 |
+| 资产 | `agent2api-wasm-halo-cursor-0.2.7.zip` 239 402 B、`.zip.sha256` 103 B、`.zip.build-info` 144 B |
+| ZIP SHA256 | `02d9f67c6dd188ce24b0b8103ef2a54a8f22cf22625ca4b11f93cd14a7a77573`（`shasum -a 256 -c` 通过） |
+| build-info | `git_commit=c303c6fd…`、`worktree=clean`、`wasm_sha256=63984daf109ba26c0ef532ca58b54c2c1f88efe3d9a2147be05844654bd1ea4a` |
+| 包内条目 | 6 项：`assets/`、`assets/halo-cursor.svg`、`assets/logo.svg`、`halo-cursor.wasm` 588 040 B、`pack.json` 482 B、`wasm.json` 433 B |
+
+**本地与 CI 产物的 wasm 哈希不同属预期**（本地 aarch64-apple-darwin 与 CI x86_64-linux），两者 `git_commit` 一致，
+发布以 CI 产物为准；`scripts/pack.sh:35-38` 已写明跨平台哈希必然不同。
+
+验证序列（全部在本机真实宿主完成）：
+
+1. 本地包 `bash scripts/pack.sh` → `dist/agent2api-wasm-halo-cursor-0.2.7.zip` 233 KB，装入宿主后 `version=0.2.7`、
+   `SMOKE PASS`（短请求 `attempts=1` 无宿主重试、续接段 71.7 s / 6 814 字符 / `end_frame`、`maxStreamContinues` 自动恢复 2）。
+2. 删除本地 0.2.7 目录，改装 CI 产物 → `/api/plugins` 显示 `version=0.2.7`、`enabled=true`、`host.ready=true`、
+   `running=true`、`crashes=0`；再次 `SMOKE PASS`（续接段 60.9 s / 4 035 字符 / `end_frame`，`attempts=1` `continues=0`）。
+
+发布后环境：宿主装载 `0.2.7`（CI 产物）、`plugin.halo-cursor.maxStreamContinues`=`2`、
+`plugin.halo-cursor.clientVersion`=`2026.09.26-dd393fe`、`autoMaxMode`=`false`、`sandUsageLookup`=`false`。
