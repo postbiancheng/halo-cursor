@@ -82,12 +82,15 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     } else {
         ""
     };
-    // The upstream closes each connection after roughly 30 s, so a long reply
-    // needs more continuations than the historical default. When the budget is
-    // what stopped the reply, say which setting raises it: a caller that only
-    // sees "已续写 2 次" cannot tell whether the plugin gave up too early.
-    // The no-progress gate and the caller cap are different stops and need
-    // different advice: "raise maxStreamContinues" is useless when the loop
+    // A long reply can need more continuations than the default, because the
+    // upstream may end a connection before the generation is done. That is not
+    // a fixed upstream lifetime: the historical "roughly 30 s" wording came
+    // from a local egress fault (C-11, resolved 2026-12-07), not from Cursor.
+    // So the advice names the setting without claiming any particular duration.
+    // When the budget is what stopped the reply, say which setting raises it: a
+    // caller that only sees "已续写 2 次" cannot tell whether the plugin gave up
+    // too early. The no-progress gate and the caller cap are different stops and
+    // need different advice: "raise maxStreamContinues" is useless when the loop
     // stopped because the last two continuations added nothing.
     let stalled = if recovery.stalled_out() {
         format!(
@@ -99,7 +102,7 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     };
     let advice = if !recovery.budget_exhausted && recovery.continues >= timeouts.max_continues {
         format!(
-            "；上游每条约 30 秒结束一次连接，长回复需要更多续接，可在插件设置中把 maxStreamContinues 调到上限 {} 后重试",
+            "；长回复可能需要的续接次数超过当前上限，可在插件设置中把 maxStreamContinues 调到上限 {} 后重试",
             config::MAX_STREAM_CONTINUES_LIMIT
         )
     } else {

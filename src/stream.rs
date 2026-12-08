@@ -60,8 +60,10 @@ pub struct Timeouts {
     pub max_output_bytes: usize,
 }
 /// Absolute ceiling on upstream attempts per generation, whatever the settings
-/// ask for. At the observed ~30 s upstream connection lifetime this bounds one
-/// generation at roughly four minutes of upstream work.
+/// ask for. This is a hard stop on retry amplification, not a duration: during
+/// the C-11 egress fault (fixed 2026-12-07) the ~30 s cut it was measured
+/// against bounded one generation at roughly four minutes of upstream work, and
+/// it still bounds a peer that keeps closing the connection early.
 pub const MAX_ATTEMPTS_CEILING: u32 = 8;
 
 /// Every way a RunSSE attempt can end. Requirement 3.5 calls for these to be
@@ -426,10 +428,11 @@ impl UsageState {
 /// How many consecutive continuations may deliver no new visible text before
 /// the generation is abandoned.
 ///
-/// Two, not one: a single attempt is routinely cut before it emits anything (the
-/// upstream closes an idle connection after ~30 s), so one empty continuation is
-/// an ordinary event. Two in a row means the continuation loop stopped making
-/// the reply longer, and another round would only repeat the same request.
+/// Two, not one: a single attempt can be cut before it emits anything (a peer
+/// closing the connection is routine, and it was the norm during the C-11
+/// egress fault), so one empty continuation is an ordinary event. Two in a row
+/// means the continuation loop stopped making the reply longer, and another
+/// round would only repeat the same request.
 ///
 /// This bound is about *whether* text appeared, never about how much: a short
 /// continuation that ends cleanly is progress, and a normal answer is never cut
@@ -615,9 +618,11 @@ pub fn decide_end(
         StreamEnd::EofCompleteFrames | StreamEnd::TransportCut | StreamEnd::HostIdleTimeout => {
             // A cut that carried no payload at all is a cold restart, not a
             // continuation: the caller holds nothing that a replay could
-            // duplicate. Measured upstream: a cursor/auto connection is closed by
-            // the peer after ~30 s (docs/10), so a slow first token used to end a
-            // whole request with a 502 even though nothing had been streamed.
+            // duplicate. A peer can close a connection before the first token
+            // arrives — routinely so during the C-11 egress fault, where the local
+            // network reclaimed silent upstream connections after ~30 s (docs/10)
+            // — so a slow first token used to end a whole request with a 502 even
+            // though nothing had been streamed.
             if silent_restart(conv, attempt, batch) && can_restart(recovery, timeouts) {
                 EndDecision::Restart
             } else if let Some(failure) = tool_turn_failure(conv, batch) {
@@ -671,12 +676,13 @@ pub fn decide_end(
 /// replay cannot duplicate a tool interaction.
 ///
 /// Reasoning alone does not block *recovery*, but it does block a *restart*.
-/// Measured 2026-12-03 (docs/15): a task needing more than ~30 s of pure thought
-/// was cut before its first visible byte, replayed from scratch, cut again, and
-/// ended with zero text and three times the bill — every single time. A replay
-/// throws the thought away, so a slow model can never finish. A turn that already
-/// reasoned is therefore continued with its own thought folded back (see
-/// `can_recover`), which resumes the thinking instead of restarting it.
+/// Measured 2026-12-03 (docs/15, during the C-11 egress fault): a task needing
+/// more than ~30 s of pure thought was cut before its first visible byte,
+/// replayed from scratch, cut again, and ended with zero text and three times
+/// the bill — every single time. A replay throws the thought away, so a slow
+/// model can never finish. A turn that already reasoned is therefore continued
+/// with its own thought folded back (see `can_recover`), which resumes the
+/// thinking instead of restarting it.
 fn silent_restart(conv: &ConversationState, attempt: &AttemptState, batch: &ToolCallState) -> bool {
     !attempt.wrote
         && !attempt.reasoned
@@ -902,11 +908,12 @@ mod tests {
     #[test]
     fn a_reasoning_only_cut_is_continued_and_stops_at_the_continuation_cap() {
         // 0.2.3 replaces the earlier "never continue a thought" rule, which was
-        // measured to make a slow task impossible: the peer closes the connection
-        // after ~30 s, a replay throws the thought away, and the model paid for
-        // the same reasoning three times while the caller got zero bytes
-        // (docs/15, 1200-character case, 3/3 identical failures). A thought is
-        // now continued with itself folded back, bounded by the continuation cap.
+        // measured to make a slow task impossible: the peer kept closing the
+        // connection after ~30 s (C-11, fixed 2026-12-07), a replay throws the
+        // thought away, and the model paid for the same reasoning three times
+        // while the caller got zero bytes (docs/15, 1200-character case, 3/3
+        // identical failures). A thought is now continued with itself folded
+        // back, bounded by the continuation cap.
         let conv = ConversationState {
             reasoning: "先想清楚再写".into(),
             ..Default::default()
@@ -1067,10 +1074,11 @@ mod tests {
 
     #[test]
     fn a_cut_before_any_output_restarts_within_the_attempt_budget() {
-        // Measured upstream: the peer closes a cursor/auto connection after ~30 s
-        // (docs/10). A slow first token therefore died as a 502 even though the
-        // caller had received nothing at all. Nothing was streamed, so a replay
-        // cannot duplicate anything: it is a restart, not a continuation.
+        // Measured during the C-11 egress fault: the peer closed a cursor/auto
+        // connection after ~30 s (docs/10). A slow first token therefore died as
+        // a 502 even though the caller had received nothing at all. Nothing was
+        // streamed, so a replay cannot duplicate anything: it is a restart, not a
+        // continuation.
         let conv = ConversationState::default();
         let attempt = AttemptState::new(0);
         let batch = ToolCallState::default();
@@ -1093,7 +1101,8 @@ mod tests {
     fn a_composed_but_unsent_tool_call_may_still_restart() {
         // The upstream was cut while composing a tool call: it observed a batch and
         // started writing it, but no call reached the caller. Refusing outright here
-        // failed a real single-tool turn at 30 s (tool suite, 2026-12-02).
+        // failed a real single-tool turn at the 30 s cut (C-11, tool suite,
+        // 2026-12-02).
         let conv = ConversationState::default();
         let attempt = AttemptState::new(0);
         let mut batch = ToolCallState {
