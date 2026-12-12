@@ -221,10 +221,14 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique_and_prefixed() {
+    fn codes_are_unique_and_use_cursor_or_host_namespace() {
         let mut seen = std::collections::BTreeSet::new();
         for code in ALL {
-            assert!(code.starts_with("cursor_"), "{code} is not namespaced");
+            // Agent2API recognizes this exact shared code as requiring user action.
+            assert!(
+                code.starts_with("cursor_") || code == REAUTHORIZATION_REQUIRED,
+                "{code} is not namespaced"
+            );
             assert!(seen.insert(code), "{code} is declared twice");
         }
     }
