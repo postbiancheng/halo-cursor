@@ -66,12 +66,14 @@ function hostRun(scenario) {
   // `active` is the scenario of the request currently running, so a second
   // invocation on the same instance can supply its own attempts and settings.
   let active = scenario
+  let accountSecret = scenario.secret ?? {accessToken: "test-token", expiresAt: 2_000_000_000_000, identity: "cursor:test"}
   let scenarioAttempts = []
   let snapshot = scenario.snapshot ?? {revision: 0, schema: 1, compatible: true, value: null}
   const events = []
   const calls = []
   const sleeps = []
   const appended = []
+  const runAuthorizations = []
   const memory = () => Buffer.from(instance.exports.memory.buffer)
   const base64 = (data) => Buffer.from(data).toString("base64")
   function call(pointer, length) {
@@ -81,8 +83,13 @@ function hostRun(scenario) {
     let error
     switch (method) {
       case "account.get":
-        result = {secret: {accessToken: "test-token", expiresAt: 2_000_000_000_000, identity: "cursor:test"}}
+        result = {secret: accountSecret}
         if (active.accountError) error = active.accountError
+        break
+      case "account.update":
+        assert.deepEqual(params.expect, accountSecret)
+        accountSecret = params.secret
+        result = {updated: true}
         break
       case "clock.now":
         result = 1_700_000_000_000 + tick
@@ -138,6 +145,7 @@ function hostRun(scenario) {
           streams.set(path, configured.chunks ?? [])
           result = {status: configured.status ?? 200, id: path, headers: {}}
         } else if (path.endsWith("/RunSSE")) {
+          runAuthorizations.push(params.headers.authorization)
           assert.equal(params.headers["connect-timeout-ms"], undefined)
           assert.equal(params.timeout_ms, undefined)
           const config = scenarioAttempts[++attempt]
@@ -232,6 +240,7 @@ function hostRun(scenario) {
     events.length = 0
     calls.length = 0
     appended.length = 0
+    runAuthorizations.length = 0
     sleeps.length = 0
     scenarioAttempts = (scenario.attempts ?? []).map((config) => ({...config, chunks: [...config.chunks]}))
     const body = scenario.body ?? {
@@ -252,7 +261,7 @@ function hostRun(scenario) {
   const output = invoke(scenario)
   return {
     invoke,
-    output, calls, sleeps, appended, snapshot, session,
+    output, calls, sleeps, appended, snapshot, session, runAuthorizations,
     // Getters, not snapshots: a test that runs a second request on the same
     // instance must observe the second request's transport activity, not the
     // first one's.
@@ -716,13 +725,49 @@ test("account and upstream auth failures retain their status before opening a st
   // Requirement 9.1: a 401 before the first byte refreshes the credential once.
   // If the refreshed credential is rejected too, the 401 is the real answer and
   // must not be rewritten into a stream error.
-  const upstream = hostRun({attempts: [
-    {status: 401, chunks: []},
-    {status: 401, chunks: []},
-  ]})
+  const upstream = hostRun({
+    secret: {authKind: "api", apiKey: "fixture-key", accessToken: "original-token",
+      expiresAt: 2_000_000_000_000, identity: "cursor:test"},
+    httpResponses: {"/auth/exchange_user_api_key": {chunks: [JSON.stringify({accessToken: "renewed-token"})]}},
+    attempts: [{status: 401, chunks: []}, {status: 401, chunks: []}],
+  })
   assert.equal(upstream.attempts, 2)
+  assert.deepEqual(upstream.runAuthorizations, ["Bearer original-token", "Bearer renewed-token"])
+  assert.equal(upstream.calls.filter((call) => call === "account.update").length, 1)
   assert.equal(upstream.output.error.status, 401)
   assert.ok(!upstream.calls.includes("stream.head"))
+})
+
+test("browser OAuth waits for reauthorization after expiry or an upstream 401", () => {
+  const secret = {authKind: "oauth", accessToken: "browser-token", refreshToken: "fixture-poll-token",
+    expiresAt: 2_000_000_000_000, identity: "cursor:test"}
+  const code = "account_origin_authorization_required"
+  const valid = hostRun({method: "token.ensure", params: {}, secret})
+  assert.equal(valid.output.result, "browser-token")
+
+  const expired = hostRun({method: "token.ensure", params: {}, secret: {...secret, expiresAt: 1}})
+  assert.equal(expired.output.error.status, 401)
+  assert.equal(expired.output.error.code, code)
+  assert.match(expired.output.error.message, /重新授权.*自动续期.*API Key/)
+  assert.ok(!expired.calls.includes("http.open"))
+
+  const forced = hostRun({method: "token.refresh", params: {}, secret})
+  assert.equal(forced.output.error.code, code)
+  assert.ok(!forced.calls.includes("http.open"))
+
+  const rejected = hostRun({secret, attempts: [{status: 401, chunks: []}]})
+  assert.equal(rejected.output.error.code, code)
+  assert.equal(rejected.attempts, 1)
+  assert.ok(!rejected.calls.includes("stream.head"))
+})
+
+test("proactive renewal requires a nonempty API key for an API account", () => {
+  const soon = {accessToken: "token", expiresAt: 1_700_000_001_000}
+  for (const [authKind, key, expected] of [["oauth", "legacy", false], ["api", "  ", false], ["api", "key", true]]) {
+    const run = hostRun({method: "token.expiring", params: {}, secret: {...soon, authKind, apiKey: key}})
+    assert.equal(run.output.result, expected)
+    assert.ok(!run.calls.includes("http.open"))
+  }
 })
 
 test("BidiAppend backs off on empty reads and resets the delay after data", () => {

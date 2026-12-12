@@ -43,6 +43,8 @@ pub const CANCELLED: &str = "cursor_cancelled";
 // ---- Category 5: authentication ----
 /// The access token is expired or rejected.
 pub const TOKEN_EXPIRED: &str = "cursor_token_expired";
+/// The credential needs user action before the gateway can retry.
+pub const REAUTHORIZATION_REQUIRED: &str = "account_origin_authorization_required";
 
 // ---- Category 6: quota ----
 /// The account is out of quota. Distinct from a failed usage query.
@@ -97,7 +99,7 @@ pub const CATEGORIES: [&str; 13] = [
 ];
 
 /// Every code this plugin can emit, for validation and documentation.
-pub const ALL: [&str; 22] = [
+pub const ALL: [&str; 23] = [
     STREAM_EOF,
     CONNECT_PROTOCOL,
     EMPTY_REPLY,
@@ -110,6 +112,7 @@ pub const ALL: [&str; 22] = [
     STREAM_IDLE,
     CANCELLED,
     TOKEN_EXPIRED,
+    REAUTHORIZATION_REQUIRED,
     QUOTA_LIMITED,
     RATE_LIMITED,
     CAPACITY,
@@ -133,7 +136,7 @@ pub fn category(code: &str) -> &'static str {
         STREAM_ERROR | APPEND_UNCONFIRMED | PARTIAL_STREAM => "transport",
         FIRST_OUTPUT_TIMEOUT | STREAM_IDLE => "timeout",
         CANCELLED => "cancel",
-        TOKEN_EXPIRED => "auth",
+        TOKEN_EXPIRED | REAUTHORIZATION_REQUIRED => "auth",
         QUOTA_LIMITED => "quota",
         RATE_LIMITED => "rate_limit",
         CAPACITY => "capacity",
@@ -170,6 +173,7 @@ pub fn canonical(raw: &str) -> &'static str {
         "stream_idle" => STREAM_IDLE,
         "cancelled" => CANCELLED,
         "token_expired" => TOKEN_EXPIRED,
+        "account_origin_authorization_required" => REAUTHORIZATION_REQUIRED,
         "quota_limited" => QUOTA_LIMITED,
         "rate_limited" => RATE_LIMITED,
         "capacity" => CAPACITY,
@@ -217,10 +221,14 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_unique_and_prefixed() {
+    fn codes_are_unique_and_use_cursor_or_host_namespace() {
         let mut seen = std::collections::BTreeSet::new();
         for code in ALL {
-            assert!(code.starts_with("cursor_"), "{code} is not namespaced");
+            // Agent2API recognizes this exact shared code as requiring user action.
+            assert!(
+                code.starts_with("cursor_") || code == REAUTHORIZATION_REQUIRED,
+                "{code} is not namespaced"
+            );
             assert!(seen.insert(code), "{code} is declared twice");
         }
     }

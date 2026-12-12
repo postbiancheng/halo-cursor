@@ -1,6 +1,6 @@
 //! Cursor login: Deep Control OAuth + API Key exchange (Magpie-aligned, no Keychain).
 
-use super::client;
+use super::{client, codes};
 use agent2api_wasm_sdk::{
     self as sdk, http, json, login,
     state::{self, Scope},
@@ -287,10 +287,31 @@ fn due(secret: &Value, lead: i64) -> bool {
     secret["expiresAt"].as_i64().unwrap_or(0) <= sdk::now().saturating_add(lead)
 }
 
+fn renewal_key(secret: &Value) -> Option<&str> {
+    if secret["authKind"] != "api" {
+        return None;
+    }
+    secret["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+fn reauthorization_required(secret: &Value) -> Error {
+    let message = if secret["authKind"] == "api" {
+        "Cursor API Key 缺失，请重新导入有效的 Cursor API Key"
+    } else {
+        "Cursor 浏览器授权已失效，请重新授权。如需自动续期，请导入 Cursor API Key。"
+    };
+    let mut error = Error::http(401, message);
+    error.code = Some(codes::REAUTHORIZATION_REQUIRED.into());
+    error
+}
+
 pub fn expiring(params: &Value) -> Result<bool> {
     let account = sdk::account()?;
     let secret = &account["secret"];
-    Ok(secret["apiKey"].is_string() && due(secret, sdk::expiring_lead(params, LEAD)))
+    Ok(renewal_key(secret).is_some() && due(secret, sdk::expiring_lead(params, LEAD)))
 }
 
 pub fn credentials(force: bool) -> Result<Value> {
@@ -304,10 +325,11 @@ pub fn credentials(force: bool) -> Result<Value> {
         return Ok(secret);
     }
 
-    // OAuth browser tokens cannot be refreshed; Magpie requires re-login.
-    if secret["authKind"] != "api" || !secret["apiKey"].is_string() {
-        if due(&secret, 0) {
-            return Err(Error::http(401, "Cursor 登录已过期，请重新授权"));
+    // This login flow only renews API-key credentials. A forced refresh after
+    // an upstream 401 must not return the same rejected browser token.
+    if renewal_key(&secret).is_none() {
+        if force || due(&secret, 0) {
+            return Err(reauthorization_required(&secret));
         }
         return Ok(secret);
     }
@@ -318,9 +340,7 @@ pub fn credentials(force: bool) -> Result<Value> {
     if current["accessToken"] != secret["accessToken"] || (!force && !due(current, LEAD)) {
         return Ok(current.clone());
     }
-    let api_key = current["apiKey"]
-        .as_str()
-        .ok_or_else(|| Error::http(401, "请重新导入 Cursor API Key"))?;
+    let api_key = renewal_key(current).ok_or_else(|| reauthorization_required(current))?;
     let (access, expires) = client::exchange_api_key(api_key)?;
     let old_subject = current["accessToken"]
         .as_str()
