@@ -35,10 +35,12 @@ jobs:
           NODE
           bash -n scripts/pack.sh
           bash -n scripts/smoke-local.sh
+          VERSION="$(jq -er '.version' pack.json)"
+          ZIP="agent2api-wasm-halo-cursor-${VERSION}-wasm32-unknown-unknown.zip"
           cd dist
-          sha256sum --check agent2api-wasm-halo-cursor-*.zip.sha256
-          unzip -tq agent2api-wasm-halo-cursor-*.zip
-          entries="$(unzip -Z1 agent2api-wasm-halo-cursor-*.zip)"
+          sha256sum --check "$ZIP.sha256"
+          unzip -tq "$ZIP"
+          entries="$(unzip -Z1 "$ZIP")"
           for entry in pack.json wasm.json halo-cursor.wasm assets/logo.svg; do
             grep -Fxq "$entry" <<< "$entries"
           done

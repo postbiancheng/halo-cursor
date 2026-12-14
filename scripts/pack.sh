@@ -9,7 +9,7 @@ NAME="$(sed -n 's/^ *"id": "\(.*\)".*/\1/p' pack.json | head -1)"
 OUT_DIR="${ROOT}/dist"
 WASM_SRC="target/wasm32-unknown-unknown/release/agent2api_halo_cursor.wasm"
 WASM_DST="${OUT_DIR}/halo-cursor.wasm"
-ZIP="${OUT_DIR}/${NAME}-${VERSION}.zip"
+ZIP="${OUT_DIR}/${NAME}-${VERSION}-wasm32-unknown-unknown.zip"
 
 # Resolve Cargo and rustc together from the toolchain declared in rust-toolchain.toml.
 RUSTUP_BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"

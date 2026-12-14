@@ -61,7 +61,7 @@ rustup toolchain install --no-self-update
 ./scripts/pack.sh
 ```
 
-产物：`dist/agent2api-wasm-halo-cursor-<version>.zip`（含 `assets/logo.svg`），另有 `.sha256` 校验文件和 `.build-info` 构建记录。
+产物：`dist/agent2api-wasm-halo-cursor-<version>-wasm32-unknown-unknown.zip`（含 `assets/logo.svg`），另有 `.sha256` 校验文件和 `.build-info` 构建记录。
 
 ## 冒烟
 
@@ -93,7 +93,9 @@ node scripts/stability-test.mjs      # 长期稳定性：规模可配置并有�
 
 ## 安装
 
-在 Agent2API 插件页面安装本地 ZIP 或 [GitHub Releases](https://github.com/postbiancheng/halo-cursor/releases) 的安装包。也可通过本机 API 安装。
+在 Agent2API 的「插件 → 更多操作 → 从 GitHub 仓库安装…」中输入 `postbiancheng/halo-cursor`。也可以从 [GitHub Releases](https://github.com/postbiancheng/halo-cursor/releases) 下载以 `-wasm32-unknown-unknown.zip` 结尾的安装包，在插件页面导入或通过本机 API 安装。
+
+仓库使用 `agent2api-plugin` 主题参与[社区自动收录](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)。社区目录由 Agent2API 定期同步。
 
 ```bash
 # 示例：通过本地 API 安装（需 AGENT2API_API_KEY）
@@ -102,7 +104,7 @@ import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
 with open("pack.json") as f:
     pack = json.load(f)
-zip_path = f"dist/{pack['id']}-{pack['version']}.zip"
+zip_path = f"dist/{pack['id']}-{pack['version']}-wasm32-unknown-unknown.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
