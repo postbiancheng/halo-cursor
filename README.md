@@ -33,7 +33,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 模型可能重复或改写后续内容，插件只能做有界的跨增量去重（400 字节窗口、匹配长度至少 8 字节且 3 字符、持有最长 1.5 秒，
 宁可多输出也不删真实内容）。客户端仍看到同一条流，各段已报告 token 用量合并返回；
 诊断注释 `: halo-cursor-diagnostics {json}` 里的 `attempts`/`continues`/`replays`/`upstreamCuts`/`resumeDroppedBytes` 可以核对每次上游请求。
-- API Key 在到期前可自动兑换新令牌。浏览器登录到期后需要重新授权。
+- 需要自动续期时，添加账号时选择「导入 Cursor API Key」，插件会用有效的 Key 兑换新令牌。浏览器授权到期或被 Cursor 拒绝后，需要重新授权。
 
 ## 文档
 

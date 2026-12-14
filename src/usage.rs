@@ -44,7 +44,8 @@ pub fn query() -> Result<Value> {
         "aiserver.v1.DashboardService/GetCurrentPeriodUsage",
         access,
         json!({}),
-    )?;
+    )
+    .map_err(|error| auth::usage_error(&secret, error))?;
     let hard = client::unary_optional(
         "aiserver.v1.DashboardService/GetHardLimit",
         access,

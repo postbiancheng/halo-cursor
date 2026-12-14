@@ -876,9 +876,9 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
             // real auth failure, not a clock skew).
             Err(mut error) if may_refresh_on_401(&error, out.head_sent, refreshed, &recovery) => {
                 refreshed = true;
-                diag.token_refreshes += 1;
                 match auth::credentials(true) {
                     Ok(fresh) => {
+                        diag.token_refreshes += 1;
                         match fresh["accessToken"]
                             .as_str()
                             .filter(|token| !token.is_empty())
@@ -891,7 +891,13 @@ fn forward_inner(body: Value, diag: &mut diagnostics::Record) -> Result<()> {
                             }
                         }
                     }
+                    Err(refresh)
+                        if refresh.code.as_deref() == Some(codes::REAUTHORIZATION_REQUIRED) =>
+                    {
+                        return Err(with_note(refresh, max_mode_note.as_deref()));
+                    }
                     Err(refresh) => {
+                        diag.token_refreshes += 1;
                         error.message =
                             format!("{}；强制刷新凭据失败：{}", error.message, refresh.message);
                         return Err(with_note(error, max_mode_note.as_deref()));

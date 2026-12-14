@@ -28,14 +28,14 @@ fn login_methods() -> Value {
       {
         "methodIndex": 0,
         "type": "oauth",
-        "label": "Cursor 浏览器授权",
+        "label": "Cursor 浏览器授权（到期需重新授权）",
         "browserMode": "external",
         "prompts": []
       },
       {
         "methodIndex": 1,
         "type": "api",
-        "label": "导入 Cursor API Key",
+        "label": "导入 Cursor API Key（支持自动续期）",
         "prompts": [{
           "key": "apiKey",
           "label": "Cursor API Key（Integrations）",
