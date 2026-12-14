@@ -33,7 +33,7 @@ fn timeouts() -> Timeouts {
 /// Soft-continue starts a new RunSSE after a recognized transport or host
 /// stream-idle failure; this is a new generation request, not server-side resume.
 /// The budget lives in the plugin settings (`maxStreamContinues`, default
-/// `config::DEFAULT_MAX_STREAM_CONTINUES`) so it can be raised without a rebuild.
+/// `config::DEFAULT_MAX_STREAM_CONTINUES`) so it can be adjusted without a rebuild.
 const CONTINUE_USER: &str = "请从断点处继续输出，不要重复已经写过的内容。";
 
 pub(crate) fn bidi_append(
@@ -1600,8 +1600,8 @@ mod tests {
         assert!(t.first_output_ms > 0);
         assert!(t.stream_idle_ms > t.heartbeat_ms);
         assert!(t.connect_ms < t.first_output_ms);
-        // Requirement 4.2: the default continuation budget is 2, not 32.
-        assert_eq!(Timeouts::production().max_continues, 2);
+        assert_eq!(t.max_continues, 5);
+        assert_eq!(t.max_attempts, 6);
     }
 
     #[test]

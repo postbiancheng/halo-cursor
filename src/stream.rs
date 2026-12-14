@@ -745,8 +745,7 @@ fn can_restart(recovery: &RecoveryState, timeouts: &Timeouts) -> bool {
     recovery.attempts < timeouts.max_attempts && !recovery.budget_exhausted
 }
 impl Timeouts {
-    /// Production defaults, matching the 0.1.13 constants but with the
-    /// continuation cap lowered to the requirement-4 default of 2.
+    /// Production defaults before applying per-provider settings.
     pub const fn production() -> Self {
         Self {
             connect_ms: 15_000,
@@ -756,8 +755,8 @@ impl Timeouts {
             append_timeout_ms: 60_000,
             recovery_budget_ms: Some(600_000),
             heartbeat_retries: 1,
-            max_attempts: 3,
-            max_continues: 2,
+            max_attempts: crate::config::DEFAULT_MAX_STREAM_CONTINUES + 1,
+            max_continues: crate::config::DEFAULT_MAX_STREAM_CONTINUES,
             max_request_bytes: 4 * 1024 * 1024,
             recovery_body_slack_bytes: 256 * 1024,
             max_output_bytes: 8 * 1024 * 1024,

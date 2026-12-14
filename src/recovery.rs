@@ -100,7 +100,10 @@ pub(crate) fn partial_stream_error(recovery: &RecoveryState, timeouts: &Timeouts
     } else {
         String::new()
     };
-    let advice = if !recovery.budget_exhausted && recovery.continues >= timeouts.max_continues {
+    let advice = if !recovery.budget_exhausted
+        && recovery.continues >= timeouts.max_continues
+        && timeouts.max_continues < config::MAX_STREAM_CONTINUES_LIMIT
+    {
         format!(
             "；长回复可能需要的续接次数超过当前上限，可在插件设置中把 maxStreamContinues 调到上限 {} 后重试",
             config::MAX_STREAM_CONTINUES_LIMIT

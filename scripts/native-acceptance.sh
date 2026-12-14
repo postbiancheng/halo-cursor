@@ -290,6 +290,7 @@ account_id = account["id"]
 ok("enabled halo-cursor account found")
 
 # Continuation OFF for the whole native section.
+original_continues = settings_row()["effective"]["maxStreamContinues"]
 set_setting("maxStreamContinues", 0, 0)
 ok("maxStreamContinues=0 (generation-level continuation disabled)")
 
@@ -393,10 +394,10 @@ for run in range(1, REPEATS + 1):
     )
 
 # ---------------------------------------------------------------------------
-# Restore the shipped default before reporting.
+# Restore the original setting before reporting.
 # ---------------------------------------------------------------------------
-set_setting("maxStreamContinues", 2, 2)
-ok("maxStreamContinues restored to 2")
+set_setting("maxStreamContinues", original_continues, original_continues)
+ok(f"maxStreamContinues restored to {original_continues}")
 
 print("\n=== verdict ===")
 by_target = {}

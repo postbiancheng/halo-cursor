@@ -14,7 +14,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | 模型 | 登录后 `AiService/AvailableModels`；常规刷新间隔 10 分钟，保留最近一次成功目录最多 7 天 |
 | 对话 | `AgentService/RunSSE` + `BidiService/BidiAppend`，走 WASM 宿主 HTTP |
 | 用量 | 套餐窗口 + On-demand（`GetHardLimit`）+ 活动赠金 grants + Grok Bot Sand |
-| 设置 | clientVersion、teamId、默认推理强度、断流续写上限（maxStreamContinues，默认 2，上限 5）、自动重试 Max Mode（autoMaxMode，默认关闭）、Grok Bot 用量查询（sandUsageLookup，默认关闭） |
+| 设置 | clientVersion、teamId、默认推理强度、断流续写上限（maxStreamContinues，默认 5，上限 5）、自动重试 Max Mode（autoMaxMode，默认关闭）、Grok Bot 用量查询（sandUsageLookup，默认关闭） |
 | 错误 | 13 类统一错误码（`src/codes.rs`），区分鉴权、额度耗尽、瞬时限流、上游容量、协议违规与中途断流 |
 
 ## 转发行为
@@ -29,7 +29,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 - 首个可交付增量到达时发送成功响应头。文本流按 Connect 结束帧判定成功。工具调用只认 Cursor 声明的批次计数收尾，绝不靠静默时间推断；调用方在下一次请求附上工具结果。流已经输出正文、推理或工具调用时发生错误，按部分输出失败处理。
 - 支持 gzip Connect 帧和分片交付。请求正文限制为 4 MiB，图片等非文本内容返回请求错误。`tool_choice: none` 禁用本轮工具。`max_tokens`、`temperature`、`parallel_tool_calls`、指定工具及强制工具调用目前没有 Cursor 参数映射。
 - RunSSE 不向宿主传 `timeout_ms`（该字段会给上游下载加硬性总期限，长流会被提前掐断）；BidiAppend 仍用 60 秒总期限。也不向 Cursor 发送 `connect-timeout-ms`。六类期限彼此独立：建连 15 秒、首包 60 秒（每次上游请求独立计时，续写后重新开始）、流空闲 90 秒、心跳间隔 5 秒、工具计数等待 30 秒、BidiAppend 60 秒。插件每次重新获得执行机会时，最多每 5 秒尝试发送一次 BidiAppend 空心跳，心跳失败独立记账、连续失败超过阈值才判流死，不再等同于业务失败；RunSSE 和 BidiAppend 的空块读取均采用 50ms 至 1 秒的指数退避，收到数据后恢复短间隔。若一次宿主 `response.read()` 持续阻塞，插件代码无法并发发心跳，因此此调整是保活尝试，不保证覆盖所有断流场景。
-- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 2，上限 5，0 表示不续写）控制。这是将已输出文本（与已发出的推理）放回上下文后的生成级续接，**并非服务端断点恢复，也不是无损续传**：
+- 插件在已有输出且尚未开始工具调用时，遇到可识别的传输中断、宿主流空闲超时，或帧边界 EOF 且未报告回合结束，会启动新的 RunSSE 请求继续生成；次数由「断流续写上限」（`maxStreamContinues`，默认 5，上限 5，0 表示不续写）控制。这是将已输出文本（与已发出的推理）放回上下文后的生成级续接，**并非服务端断点恢复，也不是无损续传**：
 模型可能重复或改写后续内容，插件只能做有界的跨增量去重（400 字节窗口、匹配长度至少 8 字节且 3 字符、持有最长 1.5 秒，
 宁可多输出也不删真实内容）。客户端仍看到同一条流，各段已报告 token 用量合并返回；
 诊断注释 `: halo-cursor-diagnostics {json}` 里的 `attempts`/`continues`/`replays`/`upstreamCuts`/`resumeDroppedBytes` 可以核对每次上游请求。
@@ -128,6 +128,7 @@ git push origin "v$version"
 
 ## 版本摘要
 
+- **0.2.9**：断流续写默认从 2 次增加到 5 次。已有显式设置保持不变，设为 0 可关闭续写。
 - **0.2.8**：修复浏览器授权可能在 24 小时后提前失效的问题。对话和用量查询遇到浏览器凭据失效时会提示重新授权。
 - **0.2.7**：措辞修正。续接预算用尽时的提示不再宣称「上游每条约 30 秒结束一次连接」（那是 2026-12-07 已修复的本机出口故障 C-11，不是 Cursor 的固有行为），改为只说明「需要的续接次数超过当前上限」；`src/stream.rs` 7 处注释同步修订。**无代码行为变化**，触发条件、上限数值与建议动作均未动。
 - **0.2.6**：单点修复。修掉上游「模型先发起工具调用、随后放弃」时的误判：上游发 `7 writing → 2 started → 3 completed` 且无 exec，旧守卫要求「已 writing 且未 started」，把这条 `completed` 丢掉，导致正文已完整交付却被判 `partial=true` + `cursor_tool_batch_incomplete`。现按上游显式声明结算该批次，并让纯被放弃的批次继续读到结束帧，按正常回复收尾；真正缺帧仍照旧报错。实测取证：真实调用路径从不发字段 3，放弃路径必发。新增 5 个单测（共 148），WASM 集成测试 87 项全过。
@@ -157,7 +158,7 @@ git push origin "v$version"
 | 项 | 约定 |
 | --- | --- |
 | 何时开发 | 只在发现**明确、可复现**的缺陷或真实功能需求时。不再做大规模重构，不重复已完成的调查（RunPoll、WebSocket Bridge、出口对照等路线均已终止并归档在 [experiments/transport-probe/](experiments/transport-probe/README.md)） |
-| 保留的能力 | 生成级续接、纯推理续接、ResumeFilter、StopFilter、无进展保护、工具调用状态机全部保留；`maxStreamContinues` 默认仍为 2 |
+| 保留的能力 | 生成级续接、纯推理续接、ResumeFilter、StopFilter、无进展保护、工具调用状态机全部保留；`maxStreamContinues` 默认 5 次，可设为 0～5 次 |
 | 首字延迟（TTFT） | **性能观察指标**，不是缺陷指标也不是门禁。只有在控制住模型、推理强度、账号、网络四项变量、并能证明插件自身引入排队时才按缺陷处理 |
 | 官方 Cursor 客户端对照 | **可选事项**，不作为发布门禁（`cursor-agent` 非交互认证不可用，见 docs/13 C-13） |
 | HTTP/2 宿主支持 | **长期优化**（docs/13 C-15），不是当前稳定版本的必要条件 |

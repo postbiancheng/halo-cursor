@@ -476,6 +476,7 @@ ok(
 # Native long stream: continuation disabled, one upstream connection expected.
 # ---------------------------------------------------------------------------
 print("\n=== native long stream (continuation disabled) ===")
+original_continues = settings_row()["effective"]["maxStreamContinues"]
 set_setting("maxStreamContinues", 0, 0)
 ok("maxStreamContinues=0 for the native section")
 
@@ -559,7 +560,7 @@ for target in NATIVE_DURATIONS:
     )
 
 if native_failures:
-    set_setting("maxStreamContinues", 2, 2)
+    set_setting("maxStreamContinues", original_continues, original_continues)
     fail("native long stream: " + "; ".join(native_failures))
 if NATIVE_DURATIONS:
     ok("native long stream: every target used one upstream attempt and no continuation")
@@ -574,11 +575,7 @@ else:
 # Generation-level continuation: enabled, and reported honestly.
 # ---------------------------------------------------------------------------
 print("\n=== generation-level continuation (enabled) ===")
-# The budget is set to the largest value the settings schema allows, so that the
-# budget itself is never the limiter in this section: what is measured is whether
-# a real cut is repaired. The default (2) is covered by the integration tests and
-# is deliberately not used here, because with a ~30 s upstream connection lifetime
-# three attempts cannot finish a multi-thousand-character reply.
+# Exercise the full continuation budget regardless of the current setting.
 set_setting("maxStreamContinues", 5, 5)
 ok("maxStreamContinues=5 for the continuation section")
 continuation_prompt = (
@@ -606,10 +603,10 @@ print(
     f"healthy={healthy}; plugin attempts={record.get('attempts')} continues={continues} "
     f"partial={partial} endReason={record.get('endReason')!r}"
 )
-# Restore the historical default before any assertion can abort the run, so a
+# Restore the original setting before any assertion can abort the run, so a
 # failed section never leaves the host configured for the test's budget.
-set_setting("maxStreamContinues", 2, 2)
-ok("maxStreamContinues restored to 2 after the continuation section")
+set_setting("maxStreamContinues", original_continues, original_continues)
+ok(f"maxStreamContinues restored to {original_continues} after the continuation section")
 continuation_unmet = []
 if healthy and continues >= 1 and not partial:
     ok(

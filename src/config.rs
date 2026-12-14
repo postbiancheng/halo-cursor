@@ -5,9 +5,8 @@ use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 pub const DEFAULT_CLIENT_VERSION: &str = "2026.09.26-dd393fe";
 pub const REASONING_AUTO: &str = "auto";
 /// Default continuation budget for recognized RunSSE transport and host idle
-/// failures. Requirement 4.2: the default is 2 and the ceiling is 5, so a
-/// misconfigured settings file cannot turn one generation into a retry storm.
-pub const DEFAULT_MAX_STREAM_CONTINUES: u32 = 2;
+/// failures. Explicit settings can lower the budget or disable it entirely.
+pub const DEFAULT_MAX_STREAM_CONTINUES: u32 = 5;
 /// Hard ceiling for `maxStreamContinues`.
 pub const MAX_STREAM_CONTINUES_LIMIT: u32 = 5;
 /// Whether the plugin may retry a request with Max Mode after Cursor rejects it.
@@ -67,7 +66,7 @@ pub fn schema() -> Value {
                 "default": DEFAULT_MAX_STREAM_CONTINUES,
                 "minimum": 0,
                 "maximum": MAX_STREAM_CONTINUES_LIMIT,
-                "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写，默认 2，上限 5。"
+                "description": "RunSSE 遇到可识别的传输中断或宿主流空闲超时后，最多重新生成几次；这是生成级续接，不是从服务端断点恢复。0 表示不续写，默认 5，上限 5。"
             },
             {
                 "key": "sandUsageLookup",

@@ -819,16 +819,17 @@ test("EOF at a frame boundary resumes partial text once without reopening client
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
-test("repeated EOFs stop at the default continuation limit of 2", () => {
-  // Requirement 4.2: the default budget is two continuations, and the very
+test("repeated EOFs stop at the default continuation limit of 5", () => {
+  // The default budget is five continuations, and the very
   // first attempt is not one of them.
-  const run = hostRun({attempts: Array.from({length: 4}, (_, index) => ({
+  const run = hostRun({attempts: Array.from({length: 7}, (_, index) => ({
     chunks: [content(String(index))],
   }))})
-  assert.equal(run.attempts, 3)
+  assert.equal(run.attempts, 6)
   assert.equal(run.done, false)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /已续写 2 次（配置上限 2 次）/)
+  assert.match(run.output.error.message, /已续写 5 次（配置上限 5 次）/)
+  assert.doesNotMatch(run.output.error.message, /调到上限/)
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
 
@@ -839,7 +840,7 @@ test("the continuation limit honours the maxStreamContinues setting", () => {
   })
   assert.equal(limited.attempts, 3)
   assert.equal(limited.output.error.code, "cursor_partial_stream")
-  assert.match(limited.output.error.message, /2 次/)
+  assert.match(limited.output.error.message, /配置上限 2 次.*调到上限 5/)
 
   const disabled = hostRun({
     settings: {maxStreamContinues: 0},
@@ -860,17 +861,17 @@ test("the continuation limit honours the maxStreamContinues setting", () => {
   // instead of silently granting an unbounded number of continuations.
   const invalid = hostRun({
     settings: {maxStreamContinues: 999},
-    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
+    attempts: Array.from({length: 7}, (_, index) => ({chunks: [content(String(index))]})),
   })
-  assert.equal(invalid.attempts, 3)
-  assert.match(invalid.output.error.message, /配置上限 2 次/)
+  assert.equal(invalid.attempts, 6)
+  assert.match(invalid.output.error.message, /配置上限 5 次/)
 
   const unavailable = hostRun({
     settingsErrors: {maxStreamContinues: {status: 503, message: "settings unavailable"}},
-    attempts: Array.from({length: 4}, (_, index) => ({chunks: [content(String(index))]})),
+    attempts: Array.from({length: 7}, (_, index) => ({chunks: [content(String(index))]})),
   })
-  assert.equal(unavailable.attempts, 3)
-  assert.match(unavailable.output.error.message, /配置上限 2 次/)
+  assert.equal(unavailable.attempts, 6)
+  assert.match(unavailable.output.error.message, /配置上限 5 次/)
 })
 
 test("an empty successful continuation is reported distinctly and not retried", () => {
@@ -883,7 +884,7 @@ test("an empty successful continuation is reported distinctly and not retried", 
   assert.equal(run.done, false)
   assert.equal(run.attempts, 2)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /已续写 1 次（配置上限 2 次）/)
+  assert.match(run.output.error.message, /已续写 1 次（配置上限 5 次）/)
   assert.doesNotMatch(run.output.error.message, /返回空回复/)
   assert.equal(run.calls.filter((call) => call === "stream.head").length, 1)
 })
@@ -898,7 +899,7 @@ test("an empty continuation keeps the preceding transport-cut diagnostic", () =>
   assert.equal(run.done, false)
   assert.equal(run.attempts, 2)
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.match(run.output.error.message, /已续写 1 次（配置上限 2 次）/)
+  assert.match(run.output.error.message, /已续写 1 次（配置上限 5 次）/)
   assert.match(run.output.error.message, /peer closed connection without sending TLS close_notify/)
 })
 
@@ -1190,23 +1191,20 @@ test("two requests on one instance do not share counters or a continuation budge
   // Requirement 15.4 (concurrency/regression): the WASM instance is reused
   // across requests, so per-request state must be rebuilt each call. The first
   // request exhausts its continuation budget and fails; the second must still
-  // be allowed its own two continuations and complete.
-  const run = hostRun({attempts: [
-    {chunks: [content("a")]}, {chunks: [content("b")]}, {chunks: [content("z")]},
-  ]})
+  // be allowed all five continuations and complete.
+  const run = hostRun({attempts: Array.from("abcdef", ch => ({chunks: [content(ch)]}))})
   assert.equal(run.output.error.code, "cursor_partial_stream")
-  assert.equal(run.attempts, 3)
+  assert.equal(run.attempts, 6)
   const second = run.invoke({attempts: [
-    {chunks: [content("c")]},
-    {chunks: [content("d")]},
-    {chunks: [content("e"), end()]},
+    ...Array.from("ghijk", ch => ({chunks: [content(ch)]})),
+    {chunks: [content("l"), end()]},
   ]})
   assert.equal(second.result, null)
-  assert.equal(run.attempts, 3)
+  assert.equal(run.attempts, 6)
   assert.equal(run.done, true)
   assert.deepEqual(
     run.frames.flatMap((frame) => frame.choices[0].delta.content ?? []),
-    ["c", "d", "e"],
+    Array.from("ghijkl"),
   )
 })
 

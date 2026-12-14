@@ -95,7 +95,7 @@ POST conversation(body)
 - 结构化请求（`response_format` 或 `text.format`）→ 不续接，切断即按 `cursor_partial_stream` 失败，不把 JSON 拼坏。
 - 续接前必须过 `body_allows`：先比 4 MiB 硬上限，再比「首次请求体 + 256 KiB」。
 - 回填只取增量（`pending()` / `pending_reasoning()`），不重发全文。
-- 默认 2 次、上限 5 次。重放与续接**共用** attempt 预算（`max_continues + 1`，上限 8），所以一次客户端请求最多打几次上游只有一个数字；认证刷新与 Max Mode 切换是 attempt 内原地重试，各自最多一次，不计入该预算。
+- 默认 5 次、上限 5 次。重放与续接**共用** attempt 预算（`max_continues + 1`，上限 8），所以一次客户端请求最多打几次上游只有一个数字；认证刷新与 Max Mode 切换是 attempt 内原地重试，各自最多一次，不计入该预算。
 - 恢复总预算 600 秒只做续接闸门，**绝不当下载超时**；预算耗尽后主循环不再发起新请求。
 
 续写去重在 `resume.rs`：窗口 400 字节、最少 8 字节且 3 个字符才认作重复、最长持有 1.5 秒；拿不准就原样放行（宁可重复也不删真实内容），删除的字节数经 `resumeDroppedBytes` 上报。
