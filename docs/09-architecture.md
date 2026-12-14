@@ -38,7 +38,7 @@ src/lib.rs          方法表与入口，唯一与 ABI 对接的层
 POST conversation(body)
   │
   ├─ 1. 解析与校验：messages / tools / max_request_bytes(4 MiB)
-  ├─ 2. 账号与令牌：auth::credentials → 必要时 401 强制刷新一次
+  ├─ 2. 账号与令牌：auth::credentials → 首次输出前收到 401 时，可续期的 API Key 最多刷新一次，浏览器授权提示重新登录
   ├─ 3. 模型解析：models::resolve → Resolved { run, max_mode, unlisted }
   ├─ 4. 构造 RunContext：会话 blobs、工具定义、env
   └─ 5. 循环（最多 1 + max_continues 次）：

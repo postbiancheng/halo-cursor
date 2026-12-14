@@ -1,4 +1,4 @@
-# 真实请求报告（累计至 0.2.7）
+# 真实请求报告（累计至 0.2.8）
 
 本报告记录整改后插件在**本机真实 Agent2API 宿主 + 真实 Cursor 账号**上的运行结果，不是模拟或桩数据。
 
@@ -566,3 +566,12 @@ SMOKE PASS
 
 发布后环境：宿主装载 `0.2.7`（CI 产物）、`plugin.halo-cursor.maxStreamContinues`=`2`、
 `plugin.halo-cursor.clientVersion`=`2026.09.26-dd393fe`、`autoMaxMode`=`false`、`sandUsageLookup`=`false`。
+
+## 0.2.8 候选包实测（2026-12-14）
+
+本机 Agent2API 加载 0.2.8 候选包后，运行 `HALO_CURSOR_NATIVE_DURATIONS=40 ./scripts/smoke-local.sh`，结果为 `SMOKE PASS`。
+
+- 模型目录、刷新和用量查询通过。短对话首字耗时 3.90 秒，宿主未重试。
+- 关闭续接后，单连接正文持续 47.5 秒，共 4,202 字符。插件和宿主各请求一次，以 `end_frame` 正常结束。
+- 开启续接后，正文持续 25.5 秒，共 3,354 字符，正常结束。未发生真实断流，恢复逻辑由离线测试覆盖。测试后确认 `maxStreamContinues` 已恢复为 2。
+- 此次实测使用已有账号。授权到期、提前拒绝和换令牌由模拟宿主验证，详见[测试报告](11-test-report.md)。

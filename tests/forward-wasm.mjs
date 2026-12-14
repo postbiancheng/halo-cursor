@@ -1063,6 +1063,36 @@ test("usage snapshots replace counters within an attempt and sum across continua
   })
 })
 
+test("browser login reports JWT expiry up to 90 days and respects an earlier rejection", () => {
+  const now = 1_700_000_000_000
+  const day = 86_400_000
+  for (const days of [0, 0.5, 50, 90, 120, null]) {
+    const claims = {exp: (now + days * day) / 1000}
+    const payload = Buffer.from(JSON.stringify(claims)).toString("base64url")
+    const accessToken = days === null ? "opaque" : `header.${payload}.signature`
+    const {output} = hostRun({
+      method: "login.poll", params: {},
+      snapshot: {revision: 1, schema: 1, compatible: true,
+        value: {expiresAt: now + 900_000, uuid: "fake", verifier: "fake"}},
+      httpResponses: {
+        "/auth/poll": {chunks: [JSON.stringify({accessToken, refreshToken: "fixture"})]},
+        "/aiserver.v1.DashboardService/GetMe": {chunks: ["{}"]},
+        "/aiserver.v1.DashboardService/GetPlanInfo": {chunks: ["{}"]},
+      },
+    })
+    const {secret, public: view} = output.result.account
+    const expected = now + Math.min(days ?? 60, 90) * day
+    assert.equal(secret.expiresAt, expected)
+    assert.equal(view.expiresAt, expected)
+    assert.equal(view.tokenExpiresAt, expected)
+    if (days === 50) {
+      const rejected = hostRun({secret, attempts: [{status: 401, chunks: []}]})
+      assert.equal(rejected.output.error.code, "account_origin_authorization_required")
+      assert.equal(rejected.attempts, 1)
+    }
+  }
+})
+
 test("login polling can recover from a settings failure and an expired reservation", () => {
   const snapshot = {
     revision: 1, schema: 1, compatible: true,

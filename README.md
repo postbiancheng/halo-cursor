@@ -34,6 +34,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 宁可多输出也不删真实内容）。客户端仍看到同一条流，各段已报告 token 用量合并返回；
 诊断注释 `: halo-cursor-diagnostics {json}` 里的 `attempts`/`continues`/`replays`/`upstreamCuts`/`resumeDroppedBytes` 可以核对每次上游请求。
 - 需要自动续期时，添加账号时选择「导入 Cursor API Key」，插件会用有效的 Key 兑换新令牌。浏览器授权到期或被 Cursor 拒绝后，需要重新授权。
+- 浏览器登录时，插件按令牌的 `exp` 记录到期时间，最长 90 天。无法读取时按 60 天估算。Cursor 可能提前拒绝令牌。升级不会改写已有账号的到期时间，重新授权后才会按新规则计算。
 
 ## 文档
 
@@ -43,7 +44,7 @@ Agent2API WASM 插件仓库：https://github.com/postbiancheng/halo-cursor
 | [docs/02-issue-register.md](docs/02-issue-register.md) | 问题清单：33 个问题的证据行号、需求条款、修法与状态 |
 | [docs/09-architecture.md](docs/09-architecture.md) | 架构说明：分层、数据流、状态类型、结束判定、资源约束、修改指南 |
 | [docs/10-real-request-report.md](docs/10-real-request-report.md) | 真实请求报告：真实宿主 + 真实账号冒烟、A/B 对照、未覆盖路径 |
-| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：148 单测 + 87 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
+| [docs/11-test-report.md](docs/11-test-report.md) | 测试报告：149 单测 + 91 集成测试、真实工具/客户端/并发验证、测试有效性审计 |
 | [docs/13-open-issues.md](docs/13-open-issues.md) | 未解决问题与第三方能力限制清单（A/B/C/D 四类） |
 | [docs/15-stability-report.md](docs/15-stability-report.md) | 长期稳定性报告：任务成功率、首字延迟、断流率、续接成功率、错误分布 |
 | [docs/16-resource-limits.md](docs/16-resource-limits.md) | 资源上限与内存语义：每处缓冲的上限、实测线性内存、能证明什么与不能证明什么 |
@@ -74,8 +75,8 @@ rustup toolchain install --no-self-update
 
 冒烟分两段，语义不同：
 
-- **原生单连接长流**：临时把 `maxStreamContinues` 设为 0，逐个目标断言插件 `attempts==1`、`continues==0`、宿主未重试、`endReason=end_frame`、`partial=false`。目标由 `HALO_CURSOR_NATIVE_TARGETS` 指定（默认 `40 60 120 300`，显式传空串可跳过），重复次数由 `HALO_CURSOR_NATIVE_REPEATS` 指定（默认 3）。网络恢复后实测 12/12 PASS（单连接 64–444 s），另有 4500 字长任务 3/3 在一次上游生成内完成。
-- **生成级续接**：把上限设为 5，确认真实切断被续接修复，并报告用了多少次。
+- **原生单连接长流**：临时把 `maxStreamContinues` 设为 0，逐个目标断言插件 `attempts==1`、`continues==0`、宿主未重试、`endReason=end_frame`、`partial=false`。目标由 `HALO_CURSOR_NATIVE_DURATIONS` 指定（默认 `40 60 120 300`，显式传空串可跳过）。网络恢复后实测 12/12 PASS（单连接 64–444 s），另有 4500 字长任务 3/3 在一次上游生成内完成。
+- **生成级续接**：把上限设为 5，报告是否发生切断、续接次数和最终完成状态。
 
 退出码：0 全通过、1 硬失败、3 原生单连接长流未达成（如实标记）。
 
@@ -99,7 +100,9 @@ node scripts/stability-test.mjs      # 长期稳定性：规模可配置并有�
 python3 - <<'PY'
 import base64, json, urllib.request, os
 key = os.environ["AGENT2API_API_KEY"]
-zip_path = "dist/agent2api-wasm-halo-cursor-0.2.3.zip"
+with open("pack.json") as f:
+    pack = json.load(f)
+zip_path = f"dist/{pack['id']}-{pack['version']}.zip"
 body = json.dumps({"packB64": base64.b64encode(open(zip_path, "rb").read()).decode()}).encode()
 req = urllib.request.Request(
     "http://127.0.0.1:3065/api/plugins/install",
@@ -116,12 +119,14 @@ PY
 对齐 `Cargo.toml`、`Cargo.lock` 和 `pack.json` 的版本。候选包通过真实短对话和至少 40 秒的长流冒烟后，再提交、推送并打标签。发行工作流会先检查标签对应的提交，再上传 ZIP、`.sha256` 和 `.build-info`。
 
 ```bash
-git tag v0.2.3
-git push origin v0.2.3
+version=$(node -p "require('./pack.json').version")
+git tag -a "v$version" -m "Halo Cursor $version"
+git push origin "v$version"
 ```
 
 ## 版本摘要
 
+- **0.2.8**：修复浏览器授权可能在 24 小时后提前失效的问题。对话和用量查询遇到浏览器凭据失效时会提示重新授权。
 - **0.2.7**：措辞修正。续接预算用尽时的提示不再宣称「上游每条约 30 秒结束一次连接」（那是 2026-12-07 已修复的本机出口故障 C-11，不是 Cursor 的固有行为），改为只说明「需要的续接次数超过当前上限」；`src/stream.rs` 7 处注释同步修订。**无代码行为变化**，触发条件、上限数值与建议动作均未动。
 - **0.2.6**：单点修复。修掉上游「模型先发起工具调用、随后放弃」时的误判：上游发 `7 writing → 2 started → 3 completed` 且无 exec，旧守卫要求「已 writing 且未 started」，把这条 `completed` 丢掉，导致正文已完整交付却被判 `partial=true` + `cursor_tool_batch_incomplete`。现按上游显式声明结算该批次，并让纯被放弃的批次继续读到结束帧，按正常回复收尾；真正缺帧仍照旧报错。实测取证：真实调用路径从不发字段 3，放弃路径必发。新增 5 个单测（共 148），WASM 集成测试 87 项全过。
 - **0.2.3**：输出正确性、请求成本与模型兼容。修掉两个 P0：GPT 系列的工具结果回传（上游工具 id 含换行，旧实现把换行改成 `__`，回传后上游匹配不到结果）与纯推理回合被冷重放（思考超过 30 秒的请求必然失败且重复计费）；续接去重改为跨增量的有界过滤；诊断补到 attempt 级并修正「把最终失败数当断流数」的口径；OpenAI 参数逐项声明支持边界；`chat.rs` 按职责拆出 `request.rs`/`tools.rs`/`recovery.rs`/`resume.rs`。真实验证：输出完整性 6/6、多模型矩阵 74/74、工具调用 11/0/1、OpenCode 任务 10/10、稳定性 31/32，续接上限阶梯证明默认值 2 是第一个可靠档位。共 113 单测 / 81 集成。
@@ -145,7 +150,7 @@ git push origin v0.2.3
 
 ## 维护模式
 
-2026-12-08 起，七阶段稳定性整改专项与 C-11 网络断流专项**正式关闭**，v0.2.7 为当前稳定版本（能力基线仍是 0.2.6，0.2.7 只改了提示措辞），进入**实际使用与缺陷驱动的维护模式**：
+2026-12-08 起，七阶段稳定性整改专项与 C-11 网络断流专项**正式关闭**，进入**实际使用与缺陷驱动的维护模式**：
 
 | 项 | 约定 |
 | --- | --- |
