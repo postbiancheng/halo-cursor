@@ -1,8 +1,9 @@
 use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
 /// Magpie/cursor-agent calendar build (no `cli-` prefix). Prefer a version that
-/// exists under `~/.local/share/cursor-agent/versions`.
-pub const DEFAULT_CLIENT_VERSION: &str = "2026.09.26-dd393fe";
+/// exists under `~/.local/share/cursor-agent/versions`. Bumped at release time
+/// to track the current mainstream CLI; users can still override in settings.
+pub const DEFAULT_CLIENT_VERSION: &str = "2026.11.22-e9042b2";
 pub const REASONING_AUTO: &str = "auto";
 /// Default continuation budget for recognized RunSSE transport and host idle
 /// failures. Explicit settings can lower the budget or disable it entirely.
