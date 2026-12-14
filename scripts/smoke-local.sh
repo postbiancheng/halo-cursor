@@ -527,9 +527,13 @@ for target in NATIVE_DURATIONS:
         if record.get("partial"):
             native_failures.append(f"{target:.0f}s: plugin recorded a partial reply")
             continue
+        if record.get("endReason") != "end_frame":
+            native_failures.append(f"{target:.0f}s: unexpected endReason={record.get('endReason')!r}")
+            continue
         if span < target:
             # The model can simply finish early. That is an unmet target, not a
             # transport failure, and it must not be reported as a healthy long run.
+            native_unmet.append(f"{target:.0f}s (finished early, span {span:.1f}s)")
             SUMMARY.append(("native", f"{target:.0f}s", f"UNMET {span:.1f}s", record, entry))
             warn(
                 f"native {target:.0f}s target not reached: the model ended after {span:.1f}s "
@@ -555,6 +559,7 @@ for target in NATIVE_DURATIONS:
     )
 
 if native_failures:
+    set_setting("maxStreamContinues", 2, 2)
     fail("native long stream: " + "; ".join(native_failures))
 if NATIVE_DURATIONS:
     ok("native long stream: every target used one upstream attempt and no continuation")
@@ -647,8 +652,7 @@ if native_unmet or continuation_unmet:
         print(
             "\nSMOKE INCOMPLETE: native single-connection long stream is NOT verified for "
             + ", ".join(native_unmet)
-            + ". The upstream closed each connection first; the plugin itself opened one "
-            "attempt with no continuation and no plugin-side timeout.",
+            + ". See the summary for early completions and interrupted streams.",
             file=sys.stderr,
         )
     if continuation_unmet:
